@@ -128,6 +128,40 @@
                 "$@"
             '';
           };
+
+          # A second, software-only fanout fleet: N aarch64 Linux guests
+          # booted by unkernel (github.com/pithings/unkernel) as in-process
+          # wasm instances — no QEMU, no KVM/HVF, no VM-capable host at all.
+          # It does not replace fanout64 (see doc/fanout-wasm.md for what
+          # each is for): it needs no /nix store on disk and no store/disk
+          # volumes, so it carries no Nix closure and benchmarks nothing
+          # about closure distribution. What it buys is a fanout target
+          # that runs anywhere Node runs, including a plain container with
+          # no nested virtualization.
+          #
+          # npm fetches `unkernel` from the registry and the SDK downloads
+          # Alpine's distro image from unkernel's GitHub release on first
+          # use, both over the network, so this builds its node_modules at
+          # run time in a scratch copy rather than in the (network-less)
+          # Nix sandbox — the same reason it is an app, not a check.
+          fanoutWasm = pkgs.writeShellApplication {
+            name = "fanout-wasm";
+            runtimeInputs = [
+              pkgs.nodejs_24
+              pkgs.openssh
+              consortiumHostCli
+            ];
+            meta.description = "Launch N unkernel wasm microVMs and verify SSH fanout into them";
+            text = ''
+              workdir=$(mktemp -d)
+              trap 'rm -rf "$workdir"' EXIT
+              cp -r ${./nix/fanout-wasm}/. "$workdir"/
+              chmod -R u+w "$workdir"
+              cd "$workdir"
+              npm install --no-audit --no-fund >/dev/null
+              exec node swarm.mjs "$@"
+            '';
+          };
           # Skill catalog harvested from the pinned context-engineering-kit.
           # `$out` is a directory of skill directories whose names equal their
           # SKILL.md `name:` frontmatter value (never the source directory
@@ -157,7 +191,7 @@
         {
 
           packages = {
-            inherit fanout64 skills;
+            inherit fanout64 fanoutWasm skills;
             fanout64-guest = fanout.runner;
           };
 
@@ -165,6 +199,12 @@
             type = "app";
             program = lib.getExe fanout64;
             meta.description = "Launch N independent microVMs and benchmark log2 Nix closure distribution";
+          };
+
+          apps.fanout-wasm = {
+            type = "app";
+            program = lib.getExe fanoutWasm;
+            meta.description = "Launch N unkernel wasm microVMs and verify SSH fanout into them";
           };
 
           # Launcher safety tests. The benchmark itself needs KVM, but its

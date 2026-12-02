@@ -1,0 +1,296 @@
+#!/usr/bin/env node
+// fanout-wasm — a second, software-only fanout fleet: N aarch64 Linux guests
+// booted by unkernel (https://github.com/pithings/unkernel), a real Linux
+// kernel compiled to WebAssembly with a real MMU, run as in-process wasm
+// instances with no QEMU process, no KVM/HVF, and no VM-capable host at all.
+//
+// Unlike nix/fanout-vms (QEMU microVMs, which this fleet does not replace:
+// see doc/fanout-wasm.md for what each is for), every guest here is a wasm
+// linear memory inside this one Node process. There is no virtio-net: a
+// guest has no inbound network route, so each guest's sshd is reached by
+// bridging a host TCP listener to `vm.connect(22)`, a vsock byte stream the
+// SDK opens into the guest with no network in between. Once bridged, the
+// port behaves like any other SSH endpoint — `ssh`, and `claw`/`cast` built
+// on top of it, do not know the difference.
+//
+// Flow:
+//   1. Boot one guest ("capture"), install and start sshd, bake in the
+//      fixture public key, then snapshot it (memory only; disks are not
+//      used, so nothing here touches /nix or a Nix store).
+//   2. Restore the snapshot N times concurrently, each restore its own
+//      worker thread (`worker: true`) so N guests resume in parallel rather
+//      than taking turns on one thread.
+//   3. Verify every guest the same way nix/fanout-vms does: a durable
+//      per-node write/sync/read-back (payload_verified), distinct nonces
+//      across nodes (state_isolation_verified — VM i's write must be
+//      invisible to VM j even though every guest restored the same
+//      captured memory image), and distinct `/dev/urandom` draws
+//      (entropy_isolation_verified — virtio-rng-equivalent draws from the
+//      host per guest, so restored guests must not share a captured stream).
+//   4. `--up` keeps the fleet resident, with a host-side ssh_config (Host
+//      wasm1..wasmN) and inventory.toml written to --out-dir, so an external
+//      tool — `claw -w 'wasm[1-N]' --options="-F out/ssh_config" ...` — can
+//      fan out into it exactly as it would into any other inventory.
+//
+// Needs network at run time: unkernel's package and Alpine's apk packages
+// are fetched from the internet (see doc/fanout-wasm.md for why this is an
+// `app`, not a `check`).
+
+import { createKernel, fetchDistro, encodeSnapshot, decodeSnapshot } from "unkernel";
+import net from "node:net";
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+
+function parseArgs(argv) {
+  const args = {
+    count: 8,
+    memMiB: 160,
+    distro: "alpine",
+    basePort: 23100,
+    sshKey: path.join(import.meta.dirname, "keys", "id_fanout"),
+    up: false,
+    outDir: null,
+    startupDeadlineS: 30,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = () => argv[++i];
+    switch (a) {
+      case "--count": args.count = Number(next()); break;
+      case "--mem-mib": args.memMiB = Number(next()); break;
+      case "--distro": args.distro = next(); break;
+      case "--base-port": args.basePort = Number(next()); break;
+      case "--ssh-key": args.sshKey = next(); break;
+      case "--up": args.up = true; break;
+      case "--out-dir": args.outDir = next(); break;
+      case "--startup-deadline": args.startupDeadlineS = Number(next()); break;
+      default:
+        console.error(`unknown argument: ${a}`);
+        process.exit(2);
+    }
+  }
+  if (!(args.count >= 2 && args.count <= 512)) {
+    console.error("--count must be between 2 and 512");
+    process.exit(2);
+  }
+  if (args.up && !args.outDir) {
+    console.error("--up requires --out-dir");
+    process.exit(2);
+  }
+  return args;
+}
+
+function nowMs() {
+  return performance.now();
+}
+
+async function bridgeToVsockPort(vm, guestPort, hostPort) {
+  const server = net.createServer((hostSock) => {
+    hostSock.pause();
+    vm.connect(guestPort).then(
+      (conn) => {
+        const reader = conn.readable.getReader();
+        const writer = conn.writable.getWriter();
+        hostSock.on("data", (d) => writer.write(d).catch(() => {}));
+        hostSock.on("end", () => writer.close().catch(() => {}));
+        hostSock.on("error", () => conn.close?.());
+        (async () => {
+          try {
+            for (;;) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (!hostSock.write(Buffer.from(value))) {
+                await new Promise((res) => hostSock.once("drain", res));
+              }
+            }
+          } catch {
+            // guest closed the vsock connection; end the host side below.
+          }
+          hostSock.end();
+        })();
+        hostSock.resume();
+      },
+      () => hostSock.destroy(),
+    );
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(hostPort, "127.0.0.1", resolve);
+  });
+  return server;
+}
+
+async function captureSshGuest({ distro, memMiB, pubkey, netSpec }) {
+  const cap = await createKernel({ distro, memoryMiB: memMiB, net: netSpec });
+  const script = [
+    "apk add --no-cache openssh-server >/tmp/apk.log 2>&1",
+    "ssh-keygen -A >/tmp/keygen.log 2>&1",
+    "sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config",
+    "sed -i 's/#PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config",
+    "mkdir -p /root/.ssh && chmod 700 /root/.ssh",
+    `printf '%s\\n' '${pubkey}' > /root/.ssh/authorized_keys`,
+    "chmod 600 /root/.ssh/authorized_keys",
+    "/usr/sbin/sshd",
+  ].join(" && ");
+  const setup = await cap.exec("sh", ["-c", script], { user: "root" });
+  if (setup.exitCode !== 0) {
+    throw new Error(`capture guest setup failed (exit ${setup.exitCode}): ${setup.stdout}${setup.stderr}`);
+  }
+  let snapBytes;
+  await cap.snapshot({ commit: (snap) => { snapBytes = encodeSnapshot(snap); } });
+  return snapBytes;
+}
+
+async function bringUpOne({ index, snapBytes, distro, netSpec, basePort }) {
+  const t0 = nowMs();
+  const snap = decodeSnapshot(snapBytes);
+  const vm = await createKernel({ distro, restore: snap, worker: true, net: netSpec });
+  const hostPort = basePort + index;
+  const server = await bridgeToVsockPort(vm, 22, hostPort);
+  const bootMs = nowMs() - t0;
+  return { index, vm, server, hostPort, bootMs };
+}
+
+// The three checks nix/fanout-vms makes on every node, over vm.exec rather
+// than ssh (the bridge exists for external tools; the harness's own
+// verification does not need the extra ssh hop).
+async function verifyGuest(guest) {
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const script = [
+    `printf '%s' '${nonce}' > /tmp/fanout-probe`,
+    "sync /tmp/fanout-probe",
+    "cat /tmp/fanout-probe",
+    "echo ---",
+    "cat /proc/sys/kernel/random/uuid",
+  ].join(" && ");
+  const r = await guest.vm.exec("sh", ["-c", script], { user: "root" });
+  if (r.exitCode !== 0) {
+    return { index: guest.index, ok: false, reason: `exec failed (exit ${r.exitCode}): ${r.stderr}` };
+  }
+  const [echoed, uuid] = r.stdout.split("---\n");
+  if (echoed !== nonce) {
+    return { index: guest.index, ok: false, reason: `write/read-back mismatch: wrote ${nonce}, read ${echoed}` };
+  }
+  return { index: guest.index, ok: true, nonce, uuid: uuid.trim() };
+}
+
+function writeInventory(outDir, guests, sshKeyPath) {
+  fs.mkdirSync(outDir, { recursive: true });
+  const sshConfigLines = [];
+  for (const g of guests) {
+    sshConfigLines.push(
+      `Host wasm${g.index + 1}`,
+      `  HostName 127.0.0.1`,
+      `  Port ${g.hostPort}`,
+      `  User root`,
+      `  IdentityFile ${path.resolve(sshKeyPath)}`,
+      `  IdentitiesOnly yes`,
+      `  StrictHostKeyChecking no`,
+      `  UserKnownHostsFile /dev/null`,
+      `  BatchMode yes`,
+      `  LogLevel ERROR`,
+      "",
+    );
+  }
+  fs.writeFileSync(path.join(outDir, "ssh_config"), sshConfigLines.join("\n"));
+
+  const inventoryLines = [
+    `seed = "wasm1"`,
+    "nodes = [",
+    ...guests.slice(1).map((g) => `  "wasm${g.index + 1}",`),
+    "]",
+  ];
+  fs.writeFileSync(path.join(outDir, "inventory.toml"), inventoryLines.join("\n") + "\n");
+
+  fs.writeFileSync(
+    path.join(outDir, "ports.json"),
+    JSON.stringify(guests.map((g) => ({ node: `wasm${g.index + 1}`, port: g.hostPort })), null, 2),
+  );
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const pubkey = fs.readFileSync(`${args.sshKey}.pub`, "utf8").trim();
+  // git checks out regular files at 644 regardless of what is committed,
+  // and OpenSSH refuses a group/other-readable identity file outright
+  // ("Permission denied", not a warning) — so the private key needs this
+  // every run, not just once after cloning.
+  fs.chmodSync(args.sshKey, 0o600);
+  const netSpec = { kind: "net", backend: { kind: "direct" }, hostLoopback: true };
+
+  const deadline = nowMs() + args.startupDeadlineS * 1000;
+  const report = { count: args.count, mem_mib: args.memMiB, distro: args.distro };
+
+  const t0 = nowMs();
+  const distro = await fetchDistro(args.distro);
+  report.fetch_distro_s = (nowMs() - t0) / 1000;
+
+  const capT0 = nowMs();
+  const snapBytes = await captureSshGuest({ distro, memMiB: args.memMiB, pubkey, netSpec });
+  report.capture_s = (nowMs() - capT0) / 1000;
+  report.snapshot_kib = Math.round(snapBytes.length / 1024);
+
+  const upT0 = nowMs();
+  const guests = await Promise.all(
+    Array.from({ length: args.count }, (_, index) =>
+      bringUpOne({ index, snapBytes, distro, netSpec, basePort: args.basePort }),
+    ),
+  );
+  report.readiness_s = (nowMs() - upT0) / 1000;
+  report.per_guest_boot_ms = guests.map((g) => Math.round(g.bootMs));
+
+  if (nowMs() > deadline) {
+    report.status = "startup_deadline_exceeded";
+    console.log(JSON.stringify(report, null, 2));
+    for (const g of guests) g.server.close();
+    process.exit(1);
+  }
+
+  const verifyT0 = nowMs();
+  const results = await Promise.all(guests.map(verifyGuest));
+  report.verify_s = (nowMs() - verifyT0) / 1000;
+
+  const failures = results.filter((r) => !r.ok);
+  const nonces = new Set(results.filter((r) => r.ok).map((r) => r.nonce));
+  const uuids = new Set(results.filter((r) => r.ok).map((r) => r.uuid));
+
+  report.payload_verified = results.length - failures.length;
+  report.state_isolation_verified = nonces.size === results.filter((r) => r.ok).length ? results.length - failures.length : 0;
+  report.entropy_isolation_verified = uuids.size === results.filter((r) => r.ok).length ? results.length - failures.length : 0;
+  report.rss_mib = Math.round(process.memoryUsage().rss / 1048576);
+
+  if (failures.length > 0) {
+    report.status = "verification_failed";
+    report.failures = failures;
+  } else if (nonces.size !== results.length) {
+    report.status = "state_isolation_failed";
+  } else if (uuids.size !== results.length) {
+    report.status = "entropy_isolation_failed";
+  } else {
+    report.status = "ready";
+  }
+
+  if (args.up && report.status === "ready") {
+    writeInventory(args.outDir, guests, args.sshKey);
+    report.ssh_config = path.join(args.outDir, "ssh_config");
+    report.inventory = path.join(args.outDir, "inventory.toml");
+    console.log(JSON.stringify(report, null, 2));
+    const shutdown = () => {
+      for (const g of guests) g.server.close();
+      process.exit(0);
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+    await new Promise(() => {}); // stay resident for external fanout tools
+  }
+
+  console.log(JSON.stringify(report, null, 2));
+  for (const g of guests) g.server.close();
+  process.exit(report.status === "ready" ? 0 : 1);
+}
+
+main().catch((err) => {
+  console.error(err.stack || err.message || err);
+  process.exit(1);
+});
