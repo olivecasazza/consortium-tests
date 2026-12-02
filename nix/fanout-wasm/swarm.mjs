@@ -6,20 +6,33 @@
 //
 // Unlike nix/fanout-vms (QEMU microVMs, which this fleet does not replace:
 // see doc/fanout-wasm.md for what each is for), every guest here is a wasm
-// linear memory inside this one Node process. There is no virtio-net: a
-// guest has no inbound network route, so each guest's sshd is reached by
-// bridging a host TCP listener to `vm.connect(22)`, a vsock byte stream the
-// SDK opens into the guest with no network in between. Once bridged, the
-// port behaves like any other SSH endpoint — `ssh`, and `claw`/`cast` built
-// on top of it, do not know the difference.
+// linear memory inside this one Node process.
+//
+// Real inbound networking, not a side channel: unkernel's own backends
+// (directBackend()/wispBackend()) are outbound-only NAT — nothing external
+// can dial into a guest over its real network stack, only over vsock
+// (vm.connect()/vm.fetch()). hostfwd.mjs fixes that on unkernel's own
+// public surface (its exported NetStack class), with no fork and no
+// rebuild: each guest gets its own NetStack instance we construct
+// ourselves, and hostfwd.mjs forwards a real host TCP port into it as a
+// normal inbound connection — the guest's sshd sees an ordinary peer on
+// its NIC, not a tunnel. See hostfwd.mjs's header for exactly how and
+// doc/fanout-wasm.md for the design writeup.
+//
+// This is why guests here do not use `worker: true` (one OS thread per
+// guest): a custom NetDevice is a live JS object (sockets, timers, byte
+// queues) that cannot cross a Worker boundary, and unkernel's worker mode
+// only accepts a plain, serializable net *spec*, reconstructing its own
+// (backend-only, outbound-only) NetStack inside the worker where we have
+// no reach. Restoring on the main thread trades some bring-up parallelism
+// for real networking; see doc/fanout-wasm.md for the measured cost.
 //
 // Flow:
 //   1. Boot one guest ("capture"), install and start sshd, bake in the
 //      fixture public key, then snapshot it (memory only; disks are not
 //      used, so nothing here touches /nix or a Nix store).
-//   2. Restore the snapshot N times concurrently, each restore its own
-//      worker thread (`worker: true`) so N guests resume in parallel rather
-//      than taking turns on one thread.
+//   2. Restore the snapshot N times concurrently, each its own NetStack and
+//      hostfwd rule (host port basePort+i -> guest port 22).
 //   3. Verify every guest the same way nix/fanout-vms does: a durable
 //      per-node write/sync/read-back (payload_verified), distinct nonces
 //      across nodes (state_isolation_verified — VM i's write must be
@@ -30,14 +43,16 @@
 //   4. `--up` keeps the fleet resident, with a host-side ssh_config (Host
 //      wasm1..wasmN) and inventory.toml written to --out-dir, so an external
 //      tool — `claw -w 'wasm[1-N]' --options="-F out/ssh_config" ...` — can
-//      fan out into it exactly as it would into any other inventory.
+//      fan out into it exactly as it would into any other inventory, over
+//      a real `ssh` TCP connection all the way to the guest's sshd.
 //
 // Needs network at run time: unkernel's package and Alpine's apk packages
 // are fetched from the internet (see doc/fanout-wasm.md for why this is an
 // `app`, not a `check`).
 
-import { createKernel, fetchDistro, encodeSnapshot, decodeSnapshot } from "unkernel";
-import net from "node:net";
+import { createKernel, fetchDistro, encodeSnapshot, decodeSnapshot, NetStack } from "unkernel";
+import { directBackend } from "unkernel/node";
+import { forwardToGuest } from "./hostfwd.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -85,44 +100,16 @@ function nowMs() {
   return performance.now();
 }
 
-async function bridgeToVsockPort(vm, guestPort, hostPort) {
-  const server = net.createServer((hostSock) => {
-    hostSock.pause();
-    vm.connect(guestPort).then(
-      (conn) => {
-        const reader = conn.readable.getReader();
-        const writer = conn.writable.getWriter();
-        hostSock.on("data", (d) => writer.write(d).catch(() => {}));
-        hostSock.on("end", () => writer.close().catch(() => {}));
-        hostSock.on("error", () => conn.close?.());
-        (async () => {
-          try {
-            for (;;) {
-              const { value, done } = await reader.read();
-              if (done) break;
-              if (!hostSock.write(Buffer.from(value))) {
-                await new Promise((res) => hostSock.once("drain", res));
-              }
-            }
-          } catch {
-            // guest closed the vsock connection; end the host side below.
-          }
-          hostSock.end();
-        })();
-        hostSock.resume();
-      },
-      () => hostSock.destroy(),
-    );
-  });
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(hostPort, "127.0.0.1", resolve);
-  });
-  return server;
+function newNetStack() {
+  // hostLoopback: true so the guest's own gateway address (10.0.2.2) also
+  // reaches the host's 127.0.0.1 for its outbound connections (apk's
+  // mirrors go out over the real backend regardless; this only affects
+  // traffic the guest itself addresses at the gateway).
+  return new NetStack({ backend: directBackend(), hostLoopback: true });
 }
 
-async function captureSshGuest({ distro, memMiB, pubkey, netSpec }) {
-  const cap = await createKernel({ distro, memoryMiB: memMiB, net: netSpec });
+async function captureSshGuest({ distro, memMiB, pubkey }) {
+  const cap = await createKernel({ distro, memoryMiB: memMiB, net: newNetStack() });
   const script = [
     "apk add --no-cache openssh-server >/tmp/apk.log 2>&1",
     "ssh-keygen -A >/tmp/keygen.log 2>&1",
@@ -142,19 +129,20 @@ async function captureSshGuest({ distro, memMiB, pubkey, netSpec }) {
   return snapBytes;
 }
 
-async function bringUpOne({ index, snapBytes, distro, netSpec, basePort }) {
+async function bringUpOne({ index, snapBytes, distro, basePort }) {
   const t0 = nowMs();
   const snap = decodeSnapshot(snapBytes);
-  const vm = await createKernel({ distro, restore: snap, worker: true, net: netSpec });
+  const netStack = newNetStack();
+  const vm = await createKernel({ distro, restore: snap, net: netStack });
   const hostPort = basePort + index;
-  const server = await bridgeToVsockPort(vm, 22, hostPort);
+  const server = forwardToGuest(netStack, { hostPort, guestPort: 22 });
   const bootMs = nowMs() - t0;
   return { index, vm, server, hostPort, bootMs };
 }
 
 // The three checks nix/fanout-vms makes on every node, over vm.exec rather
-// than ssh (the bridge exists for external tools; the harness's own
-// verification does not need the extra ssh hop).
+// than ssh (the host-fwd listener exists for external tools; the harness's
+// own verification does not need the extra TCP hop).
 async function verifyGuest(guest) {
   const nonce = crypto.randomBytes(16).toString("hex");
   const script = [
@@ -217,7 +205,6 @@ async function main() {
   // ("Permission denied", not a warning) — so the private key needs this
   // every run, not just once after cloning.
   fs.chmodSync(args.sshKey, 0o600);
-  const netSpec = { kind: "net", backend: { kind: "direct" }, hostLoopback: true };
 
   const deadline = nowMs() + args.startupDeadlineS * 1000;
   const report = { count: args.count, mem_mib: args.memMiB, distro: args.distro };
@@ -227,14 +214,14 @@ async function main() {
   report.fetch_distro_s = (nowMs() - t0) / 1000;
 
   const capT0 = nowMs();
-  const snapBytes = await captureSshGuest({ distro, memMiB: args.memMiB, pubkey, netSpec });
+  const snapBytes = await captureSshGuest({ distro, memMiB: args.memMiB, pubkey });
   report.capture_s = (nowMs() - capT0) / 1000;
   report.snapshot_kib = Math.round(snapBytes.length / 1024);
 
   const upT0 = nowMs();
   const guests = await Promise.all(
     Array.from({ length: args.count }, (_, index) =>
-      bringUpOne({ index, snapBytes, distro, netSpec, basePort: args.basePort }),
+      bringUpOne({ index, snapBytes, distro, basePort: args.basePort }),
     ),
   );
   report.readiness_s = (nowMs() - upT0) / 1000;
