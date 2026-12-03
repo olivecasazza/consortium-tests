@@ -150,8 +150,10 @@ async function bringUpOne({ index, snapBytes, distro, basePort, peers }) {
 // vm A sends a nonce over a plain TCP connection to vm B's
 // guestPeerAddress() (10.0.3.<B+1>), not B's own 10.0.2.15 (every guest's
 // own subnet has that exact address — dialing it reaches yourself, not
-// another guest) and not the gateway's hostfwd path (that one completes a
-// handshake but relays no bytes: see doc/fanout-wasm.md). Plain `nc`, not
+// another guest). The direct bridge, not a detour through the gateway
+// (10.0.2.2) and the host's loopback into B's hostfwd listener: that
+// detour works too since forwardToGuest allows half-open sockets, but it
+// costs two real host sockets per connection for nothing. Plain `nc`, not
 // ssh: both guests are clones of the same captured image with the same
 // host key and no client-side identity for each other's sshd, and this
 // check only needs to prove real bytes crossed, not reproduce ssh.

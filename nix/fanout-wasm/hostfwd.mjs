@@ -368,9 +368,17 @@ class InboundTcpConn {
  *
  * Returns the listening `net.Server`; `close()` it to stop forwarding (in
  * flight connections finish on their own).
+ *
+ * `allowHalfOpen: true` is load-bearing, not cosmetic: with Node's default
+ * (false), a client that half-closes — sends its request, then EOF, then
+ * waits for the answer, as `nc < file` does — gets its socket auto-ended
+ * by Node the moment that EOF arrives, and every byte the guest replies
+ * with afterwards is silently dropped. The guest-side flow already
+ * handles half-close correctly (FIN one way, data the other); the host
+ * socket has to let it.
  */
 export function forwardToGuest(stack, { hostPort, guestPort, hostAddress = "127.0.0.1" }) {
-  const server = net.createServer((socket) => {
+  const server = net.createServer({ allowHalfOpen: true }, (socket) => {
     socket.pause(); // no data until the guest-side handshake completes
     let port;
     let key;
@@ -406,9 +414,11 @@ export function guestPeerAddress(index) {
  * directly to `ev` (the `NetConnectionEvents` of the GUEST making the
  * outbound call) — no real socket anywhere in the middle. `aSideConn`,
  * returned to the caller, is the `NetConnection` NetStack's own internal
- * TcpConn expects back from `NetBackend.connect()`.
+ * TcpConn expects back from `NetBackend.connect()`. Exported so a caller
+ * running guests on several threads can open the same bridge on the
+ * thread that owns `peerStack`, with `ev` proxied from another thread.
  */
-function bridgeToGuest(peerStack, guestPort, ev) {
+export function bridgeToGuest(peerStack, guestPort, ev) {
   const bus = new EventEmitter(); // the "socket" InboundTcpConn.attachSocket listens on
   let destroyed = false;
 
@@ -456,16 +466,20 @@ function bridgeToGuest(peerStack, guestPort, ev) {
  * another guest's `guestPeerAddress()` bridges directly into that guest's
  * NetStack, at whatever port was dialed, instead of opening a real
  * connection; everything else (the real internet, `apk`'s mirrors, the
- * gateway) is unaffected. `peers` is a live `Map<string, NetStack>` —
- * safe to populate after this wrapper is built and handed to
+ * gateway) is unaffected. `peers` is a live `Map<string, NetStack |
+ * { connectPeer(port, ev) }>` — a NetStack for a guest on this thread,
+ * or a connector for one on another thread (which must return a
+ * `NetConnection` and report through `ev`, as `bridgeToGuest` does).
+ * Safe to populate after this wrapper is built and handed to
  * `createKernel()`, since `connect()` only reads it lazily, at dial time.
  */
 export function withGuestPeers(backend, peers) {
   return {
     connect(addr, ev) {
-      const peerStack = peers.get(addr.host);
-      if (peerStack) return bridgeToGuest(peerStack, addr.port, ev);
-      return backend.connect(addr, ev);
+      const peer = peers.get(addr.host);
+      if (!peer) return backend.connect(addr, ev);
+      if (typeof peer.connectPeer === "function") return peer.connectPeer(addr.port, ev);
+      return bridgeToGuest(peer, addr.port, ev);
     },
     udp: backend.udp ? (addr, ev) => backend.udp(addr, ev) : undefined,
     lookup: (name) => backend.lookup(name),
