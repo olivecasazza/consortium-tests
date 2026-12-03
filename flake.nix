@@ -147,7 +147,7 @@
           # fetched input in this flake) — so the app's own script no longer
           # runs `npm install` at every invocation. What this does NOT make
           # hermetic: the SDK's first-use download of the Alpine distro
-          # image, and the `apk add` steps both drivers' capture runs inside
+          # image, and the `apk add` steps every driver's capture runs inside
           # a *fresh guest* on every single invocation (see
           # doc/fanout-wasm.md) — those still need the network every run,
           # which is why these stay apps, not checks.
@@ -163,23 +163,45 @@
             '';
           };
 
-          fanoutWasm = pkgs.writeShellApplication {
+          # One of nix/fanout-wasm's node drivers, run from a writable copy
+          # of the directory next to its node_modules. Not `exec node`: an
+          # exec'd shell never runs its EXIT trap, and the copy leaked on
+          # every run until this replaced it. Node runs as a child instead,
+          # its exit status is the app's, and a signal to the app reaches it
+          # (a resident fleet shuts down on SIGTERM).
+          fanoutWasmNodeApp =
+            { name, script, description, runtimeInputs, args ? "" }:
+            pkgs.writeShellApplication {
+              inherit name runtimeInputs;
+              meta.description = description;
+              text = ''
+                workdir=$(mktemp -d)
+                cp -r ${./nix/fanout-wasm}/. "$workdir"/
+                cp -r ${fanoutWasmDeps}/node_modules "$workdir"/node_modules
+                chmod -R u+w "$workdir"
+                cd "$workdir"
+                node ${script} ${args} "$@" &
+                child=$!
+                # Under writeShellApplication's `set -e`, a failing command
+                # here would abort the trap before the rm and become the exit
+                # status; the child has usually exited already.
+                trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; rm -rf "$workdir"' EXIT
+                trap 'exit 130' INT
+                trap 'exit 143' TERM
+                wait "$child"
+              '';
+            };
+
+          fanoutWasm = fanoutWasmNodeApp {
             name = "fanout-wasm";
+            script = "swarm.mjs";
             runtimeInputs = [
               pkgs.nodejs_24
+              pkgs.coreutils
               pkgs.openssh
               consortiumHostCli
             ];
-            meta.description = "Launch N unkernel wasm microVMs and verify SSH fanout into them";
-            text = ''
-              workdir=$(mktemp -d)
-              trap 'rm -rf "$workdir"' EXIT
-              cp -r ${./nix/fanout-wasm}/. "$workdir"/
-              cp -r ${fanoutWasmDeps}/node_modules "$workdir"/node_modules
-              chmod -R u+w "$workdir"
-              cd "$workdir"
-              exec node swarm.mjs "$@"
-            '';
+            description = "Launch N unkernel wasm microVMs and verify SSH fanout into them";
           };
 
           # fanout64's closure-distribution benchmark on the fanout-wasm
@@ -191,27 +213,17 @@
           # cache, not fanout64's glibc one. See
           # nix/fanout-wasm/closure-bench.mjs's header for the full design.
           wasmClosurePayload = nixpkgs.legacyPackages.aarch64-linux.pkgsStatic.hello;
-          fanoutWasmClosure = pkgs.writeShellApplication {
+          fanoutWasmClosure = fanoutWasmNodeApp {
             name = "fanout-wasm-closure";
+            script = "closure-bench.mjs";
+            args = "--store-path ${wasmClosurePayload} --expect-stdout 'Hello, world!\\n'";
             runtimeInputs = [
               pkgs.nodejs_24
               pkgs.coreutils
               pkgs.nix
               pkgs.openssh
             ];
-            meta.description = "Relay a real Nix store path log2-fanout across unkernel wasm microVMs with nix copy over ssh-ng";
-            text = ''
-              workdir=$(mktemp -d)
-              trap 'rm -rf "$workdir"' EXIT
-              cp -r ${./nix/fanout-wasm}/. "$workdir"/
-              cp -r ${fanoutWasmDeps}/node_modules "$workdir"/node_modules
-              chmod -R u+w "$workdir"
-              cd "$workdir"
-              exec node closure-bench.mjs \
-                --store-path ${wasmClosurePayload} \
-                --expect-stdout 'Hello, world!\n' \
-                "$@"
-            '';
+            description = "Relay a real Nix store path log2-fanout across unkernel wasm microVMs with nix copy over ssh-ng";
           };
 
           # A distributed Nix build across the fanout-wasm fleet, driven by
@@ -222,28 +234,15 @@
           # built by Nix's own `builders` and by consortium's scatter-gather
           # spec P0 (cascade-copy, claw per level, guest-to-guest nix copy).
           # See doc/fanout-wasm.md, "Distributed Nix builds".
-          fanoutWasmBuildFleet = pkgs.writeShellApplication {
+          fanoutWasmBuildFleet = fanoutWasmNodeApp {
             name = "fanout-wasm-build-fleet";
+            script = "build-fleet.mjs";
             runtimeInputs = [
               pkgs.nodejs_24
               pkgs.coreutils
               pkgs.openssh
             ];
-            meta.description = "Keep N unkernel wasm microVMs with Nix stores up for consortium to build on";
-            text = ''
-              workdir=$(mktemp -d)
-              cp -r ${./nix/fanout-wasm}/. "$workdir"/
-              cp -r ${fanoutWasmDeps}/node_modules "$workdir"/node_modules
-              chmod -R u+w "$workdir"
-              cd "$workdir"
-              # Not exec: the trap removes the copy, and a signal to this
-              # wrapper has to reach the fleet, which shuts down on SIGTERM.
-              node build-fleet.mjs "$@" &
-              fleet=$!
-              trap 'kill "$fleet" 2>/dev/null; wait "$fleet" || true; rm -rf "$workdir"' EXIT
-              trap 'exit 0' INT TERM
-              wait "$fleet"
-            '';
+            description = "Keep N unkernel wasm microVMs with Nix stores up for consortium to build on";
           };
           fanoutWasmBuild = pkgs.writeShellApplication {
             name = "fanout-wasm-build";

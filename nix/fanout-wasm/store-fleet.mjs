@@ -1,6 +1,6 @@
 // store-fleet.mjs — a fanout-wasm fleet whose guests each have their own
 // Nix store on a real ext4 disk. Used by closure-bench.mjs (relay one store
-// path) and build-demo.mjs (build a derivation graph across the fleet).
+// path) and build-fleet.mjs (a resident fleet for distributed builds).
 //
 // Real disk, not a side channel: unkernel's own block-device API
 // (js/core/block.ts's BlockDevice, js/node/disk.ts's FileDisk) is public,
