@@ -144,28 +144,56 @@ takes up to 512), it just was not run at that size in this pass.
 
 **Costs — why this stays a separate, experimental tier rather than replacing
 fanout64:**
-- **No disk, so no closure benchmark.** fanout64 exists to measure Nix
-  closure distribution onto a real on-disk store; unkernel guests keep
-  everything in memory.
-- **Guest-to-guest is still not wired up.** Each guest's `NetStack` is its
-  own isolated `10.0.2.0/24` — fine for host→N fanout (what `claw`/`cast` do
-  by default), but there is no shared L2/L3 between guests, so fanout64's
-  multi-hop `cascade-copy` relay (guest-to-guest, `root@10.0.2.2:<port>`)
-  has nothing to run on here. `hostfwd.mjs`'s inbound mechanism could in
-  principle forward guest→guest too (same active-open trick, guest B's
-  `NetStack` playing the "host" side), but that is a second, unattempted
-  piece of work, not a limitation of the technique.
-- **aarch64 user space only, emulated.** Fine for SSH/orchestration-shaped
-  work; CPU-heavy guest work is slower than native.
-- **Not hermetic.** `npm install` (the `unkernel` package) and the SDK's
-  first-use download of the Alpine distro image both need the network, so
-  `fanout-wasm` is a flake **app**, not a **check** — same reasoning as
-  fanout64's real run also being an app rather than a check.
-- Licensing: the npm package is `MIT AND GPL-2.0-only` (SDK/CLI MIT, the
-  compiled kernel GPL-2.0) — compatible to vendor, same shape as Linux
-  itself. `hostfwd.mjs` is original code against unkernel's public API, not
-  a derivative of its source, and is MIT-licensed to match the SDK it sits
-  beside.
+- **No *persistent* disk wired up, so no closure benchmark yet — not a
+  hard limit of unkernel.** `/proc/mounts` inside a guest shows `/dev/wda`
+  (erofs, read-only) backing the Alpine base image under an overlay whose
+  writable layer is tmpfs — so there *is* a real block device today, it's
+  just read-only, and every write is ephemeral RAM lost on teardown.
+  unkernel's public `BlockDevice`/`FileDisk` API (`js/core/block.ts`,
+  `js/node/disk.ts`) fully supports a writable, snapshot-compatible disk
+  image with its own write-generation tracking — a real Nix-closure
+  benchmark on an actual on-disk store is achievable here, just
+  unattempted, the same shape as the guest-to-guest gap below.
+- **Guest-to-guest is still not wired up — verified directly, including a
+  wrong first impression worth recording.** Each guest's `NetStack` is its
+  own isolated `10.0.2.0/24` — fine for host→N fanout (what `claw`/`cast`
+  do by default), but there is no shared L2/L3 between guests, so
+  fanout64's multi-hop `cascade-copy` relay has nothing to run on here. A
+  shallow check (`nc -zv`) from inside one guest reports "open" against
+  *both* another guest's own address and the gateway-forwarded path to
+  it — looking like it already works. It doesn't: the first is guest A
+  connecting to itself (every independently-booted guest gets the *same*
+  address, `10.0.2.15`, inside its own isolated subnet — it is not guest
+  B at all), and the second completes a TCP handshake but relays no
+  actual bytes (empty SSH banner). `hostfwd.mjs`'s inbound mechanism could
+  in principle forward guest→guest too (same active-open trick, guest B's
+  `NetStack` playing the "host" side), but that is unattempted, real work,
+  not something already working under the surface.
+- **aarch64 user space only, emulated.** Confirmed against unkernel's own
+  README, not just this doc's own wording: the kernel itself runs as
+  native wasm (not emulated), and only aarch64 *user* programs run through
+  kwemu, an aarch64 CPU JIT linked into the kernel. Fine for
+  SSH/orchestration-shaped work; CPU-heavy guest work is slower than
+  native.
+- **Not hermetic — worse than "first use" framing suggests.** `npm
+  install` (the `unkernel` package) needs the network, but a warm local
+  npm cache lets it succeed even with the network namespace blocked —
+  that part is sometimes free. What isn't: capture runs `apk add
+  --no-cache openssh-server` inside a fresh guest on *every* invocation
+  (nothing from a prior process run is cached to disk), confirmed by
+  running with the Alpine distro image already cached and the network
+  blocked — it still fails. So `fanout-wasm` needs live network on every
+  run, not once; it stays a flake **app**, not a **check**, for the same
+  reason fanout64's real run is an app rather than a check, just for a
+  larger reason than originally written here.
+- Licensing: confirmed via `npm view unkernel license` and the shipped
+  `LICENSE` file — `MIT AND GPL-2.0-only` (SDK/CLI MIT, the compiled
+  kernel GPL-2.0) — compatible to vendor, same shape as Linux itself.
+  `hostfwd.mjs` read side by side with unkernel's internal, unexported
+  `TcpConn`/`ByteQueue` (`js/core/net.ts`): same protocol shape, because
+  interoperating with `NetStack`'s dispatch requires it, but independently
+  written code, not a copy — original, MIT-licensed to match the SDK it
+  sits beside.
 
 ## Running it
 
