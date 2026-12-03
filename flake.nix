@@ -211,6 +211,32 @@
                 "$@"
             '';
           };
+
+          # A distributed Nix build across the fanout-wasm fleet, run two
+          # ways on the same guests: Nix's own `builders` (the host is the
+          # hub for every input and output) and consortium's
+          # doc/scatter-gather-build.md P0 (guests build their subtrees,
+          # pull intermediates from each other, the host gathers only the
+          # root). See nix/fanout-wasm/build-demo.mjs's header.
+          fanoutWasmBuild = pkgs.writeShellApplication {
+            name = "fanout-wasm-build";
+            runtimeInputs = [
+              pkgs.nodejs_24
+              pkgs.coreutils
+              pkgs.nix
+              pkgs.openssh
+            ];
+            meta.description = "Distributed Nix build across unkernel wasm microVMs: Nix's own builders vs peer-to-peer scatter-gather";
+            text = ''
+              workdir=$(mktemp -d)
+              trap 'rm -rf "$workdir"' EXIT
+              cp -r ${./nix/fanout-wasm}/. "$workdir"/
+              cp -r ${fanoutWasmDeps}/node_modules "$workdir"/node_modules
+              chmod -R u+w "$workdir"
+              cd "$workdir"
+              exec node build-demo.mjs "$@"
+            '';
+          };
           # Skill catalog harvested from the pinned context-engineering-kit.
           # `$out` is a directory of skill directories whose names equal their
           # SKILL.md `name:` frontmatter value (never the source directory
@@ -240,7 +266,7 @@
         {
 
           packages = {
-            inherit fanout64 fanoutWasm fanoutWasmDeps fanoutWasmClosure skills;
+            inherit fanout64 fanoutWasm fanoutWasmDeps fanoutWasmClosure fanoutWasmBuild skills;
             fanout64-guest = fanout.runner;
           };
 
@@ -260,6 +286,12 @@
             type = "app";
             program = lib.getExe fanoutWasmClosure;
             meta.description = "Relay a real Nix store path log2-fanout across unkernel wasm microVMs with nix copy over ssh-ng";
+          };
+
+          apps.fanout-wasm-build = {
+            type = "app";
+            program = lib.getExe fanoutWasmBuild;
+            meta.description = "Distributed Nix build across unkernel wasm microVMs: Nix's own builders vs peer-to-peer scatter-gather";
           };
 
           # Launcher safety tests. The benchmark itself needs KVM, but its

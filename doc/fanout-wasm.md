@@ -10,7 +10,7 @@ are wasm linear memory. (Both hosts the numbers below were taken on have
 `/dev/kvm`, because fanout64 ran on them for the comparison; nothing in
 fanout-wasm uses it.)
 
-Two drivers share the fleet:
+Three drivers share the fleet:
 
 - `swarm.mjs` (`nix run .#fanout-wasm`) brings N guests up with sshd and
   verifies them; with `--up` it stays resident so `claw`/`cast` can fan
@@ -19,6 +19,11 @@ Two drivers share the fleet:
   closure-distribution benchmark on this fleet: a real Nix store path,
   relayed log2-fanout with fanout64's own per-hop command into every
   guest's Nix store on a real ext4 disk.
+- `build-demo.mjs` (`nix run .#fanout-wasm-build`) distributes a real Nix
+  build — a merge sort as a derivation graph — across the guests, twice:
+  with Nix's own remote builders, and with consortium's scatter–gather
+  design (guests exchange intermediates directly). See "Distributed Nix
+  builds".
 
 **This does not replace fanout64.** It measures the same thing on a fleet
 that needs no virtualization, and on the same host it comes up faster and
@@ -234,6 +239,88 @@ wrong things. Measured step by step instead:
   and polling for completion (~0.3 s per hop in setup alone). That relay is
   gone; hops are now fanout64's `nix copy`.
 
+## Distributed Nix builds (`build-demo.mjs`)
+
+consortium's [`doc/scatter-gather-build.md`](https://github.com/olivecasazza/consortium/blob/master/doc/scatter-gather-build.md)
+is a design spec with nothing implemented: fan a derivation graph out over
+a pool, let nodes exchange intermediates with each other, gather only what
+was asked for. Its P0 is "Nix does the heavy lifting … validates the win on
+real hardware". This fleet is real hardware for that purpose — every guest
+has its own Nix store, sshd and guest-to-guest TCP — so `build-demo.mjs`
+runs P0 against the baseline it is meant to beat.
+
+**The graph** (`build-demo.nix`): a merge sort. L leaf derivations each
+generate 2000 Park–Miller numbers and sort them; a binary tree of merge
+derivations merges them (a streaming two-way merge in `awk` — busybox's
+`sort` has no merge mode and silently re-sorts: 24.2 s vs 5.8 s for 128k
+lines in a guest). 2L−1 derivations, log2 L + 1 deep. The builder is the
+guest image's own busybox `/bin/sh` with Nix's sandbox off, so the graph has
+no inputs but itself and only these `aarch64-linux` guests can build it.
+Every output carries a `trace` naming the guest that built each derivation
+below it, so the gathered root records the whole placement.
+
+**Two schedulers, same guests, same graph** (a different `salt`, so no
+output is shared between them):
+
+- **hub** — Nix's own distributed builds: the host runs `nix-store
+  --realise` with every guest in `builders` and `max-jobs = 0`. The host
+  pushes every input out and pulls every output back. This is the spec's
+  `HubBaseline`.
+- **scatter** — the spec's P0 with `SubtreePartition` placement: leaf i on
+  guest i, each merge on the guest that built its left child. The host
+  ships each guest only the `.drv` closure of the subtree it owns (§6 step
+  1), all guests at once; each guest builds a node as soon as its children
+  are built, pulling the one child it lacks from the peer that built it
+  (`nix copy --from ssh-ng://<peer>`, guest to guest); the host gathers
+  only the root.
+
+The host side uses a throwaway chroot store (`--store <scratch>/host-store`)
+as an unprivileged user and never touches the host's `/nix/store`.
+
+**Verified**, every run, both modes: the root's sorted list is
+byte-identical to the one the host computes itself; the root's trace names
+every derivation exactly once (each built exactly once — the spec's §8
+invariant); for scatter, every derivation was built on the guest the plan
+put it on; and both modes' results have the same SHA-256.
+
+**Results** — hp02 (as above), 3 runs per size, median with min–max:
+
+| N  | derivations | hub makespan | scatter makespan | hub ÷ scatter | guests building (hub / scatter) | outputs landing on the host (hub / scatter) |
+|----|-------------|--------------|------------------|---------------|---------------------------------|---------------------------------------------|
+| 16 | 31  | 69.9 s (69.7–71.0)    | 47.1 s (46.3–47.8)    | 1.49× | 4 / 16 | 31 (1.68 MB) / 1 (0.34 MB) |
+| 32 | 63  | 138.4 s (138.3–139.7) | 88.6 s (82.9–88.9)    | 1.56× | 4 / 32 | 63 (4.03 MB) / 1 (0.67 MB) |
+| 64 | 127 | 283.0 s (280.7–283.3) | 185.8 s (182.3–186.1) | 1.52× | 6 / 64 | 127 (9.40 MB) / 1 (1.34 MB) |
+
+Load average during the runs: 1.96–6.83, the harness's own.
+
+What it shows:
+
+- **Nix dispatches remote builds one at a time.** In hub mode the host
+  starts a build every 1.57–1.59 s (median, every run, every fleet size),
+  and keeps only 4, 4 and 6 guests busy at 16, 32 and 64. At 64, hub's
+  leaf level alone takes 102.7 s: 64 dispatches × 1.59 s. The cause is in
+  Nix:
+  [`DerivationBuildingGoal::tryBuildHook`](https://github.com/NixOS/nix/blob/master/src/libstore/build/derivation-building-goal.cc)
+  blocks the requester's worker on a `readLine` from the build hook, and
+  the hook
+  ([`build-remote.cc`](https://github.com/NixOS/nix/blob/master/src/nix/build-remote/build-remote.cc))
+  opens the SSH store and calls `connect()` before it answers `# accept`.
+  So the requester starts builds one SSH-connect at a time, and a builder
+  whose `ssh` + `nix-daemon --stdio` startup is slow (here: emulated) caps
+  the pool at roughly build time ÷ connect time, however many machines are
+  listed. The spec's §2 lists the hub's costs; this one is not among them.
+- **Scatter uses every guest** and wins by 1.49–1.56×, while all 2L−1
+  outputs land on the host in hub mode against 1 in scatter (9.40 MB vs
+  1.34 MB at 64).
+- **The critical path bounds both.** A merge sort's top merges handle the
+  most data on one guest each. In one 64-guest run (186 s), scatter's top
+  three levels — 7 of 127 derivations — took 87 s, the root merge alone
+  43 s. The spec's §7 predicts exactly this ("No win: the critical path").
+- **Scatter's costs are per-process startup.** Shipping the `.drv`s takes
+  5.2, 13.8 and 38.5 s at 16/32/64 guests (one host `nix copy` per guest, all at once,
+  each starting `sshd` and `nix-daemon` in an emulated guest), and a peer
+  copy 2.9, 3.2 and 5.7 s median — for at most 1.3 MB.
+
 ## What this buys, and what it still doesn't
 
 **Buys:**
@@ -279,6 +366,7 @@ wrong things. Measured step by step instead:
 nix run .#fanout-wasm -- --count 8                          # boot, verify, report JSON, exit
 nix run .#fanout-wasm -- --count 32 --up --out-dir /tmp/fw  # stay resident for external fanout
 nix run .#fanout-wasm-closure -- --count 64                 # real Nix stores + log2-fanout nix copy
+nix run .#fanout-wasm-build -- --count 16                   # distributed Nix build: hub vs scatter
 ```
 
 `swarm.mjs`'s flags: `--count`, `--workers` (default: host cores),
@@ -296,3 +384,11 @@ report naming which guest and which check failed.
 node and why — wrong output, a store path that isn't valid with the host's
 NAR hash, or `/nix` not being real ext4 on `/dev/wdb`. The report also
 records `disk_dir`, `host_load_1m`, `host_to_seed_s` and `relay_s`.
+
+`build-demo.mjs`'s flags: `--count`, `--workers`, `--leaves` (default:
+`--count`), `--per-leaf` (default 2000), `--mode` (`hub`, `scatter` or
+`both`, the default), `--mem-mib`, `--disk-mib`, `--distro`, `--base-port`,
+`--ssh-key`. Live progress — every dispatch, build and peer copy with its
+time — and a per-level summary go to stderr; the JSON report to stdout.
+Exit code 0 only when every check above passed in every mode run; the
+report's `failures` lists what didn't.

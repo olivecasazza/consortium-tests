@@ -23,10 +23,33 @@ import { createKernel, fetchDistro, decodeSnapshot, NetStack } from "unkernel";
 import { directBackend, FileDisk } from "unkernel/node";
 import { forwardToGuest, withGuestPeers, guestPeerAddress, bridgeToGuest } from "./hostfwd.mjs";
 import { Worker, MessageChannel, isMainThread, workerData, parentPort } from "node:worker_threads";
+import fs from "node:fs";
+import path from "node:path";
 
 /** A guest's network: hostLoopback so the gateway (10.0.2.2) reaches the host's 127.0.0.1, and `peers` so another guest's guestPeerAddress() bridges straight into it. */
 export function newNetStack(peers = new Map()) {
   return new NetStack({ backend: withGuestPeers(directBackend(), peers), hostLoopback: true });
+}
+
+/** Writes an OpenSSH client config to `file`: one `Host wasm<index+1>` per entry of `guests` (`{ index, hostPort }`), reaching that guest's hostfwd.mjs forward as root with the fixture key. */
+export function writeSshConfig(file, guests, sshKeyPath) {
+  const lines = [];
+  for (const g of guests) {
+    lines.push(
+      `Host wasm${g.index + 1}`,
+      `  HostName 127.0.0.1`,
+      `  Port ${g.hostPort}`,
+      `  User root`,
+      `  IdentityFile ${path.resolve(sshKeyPath)}`,
+      `  IdentitiesOnly yes`,
+      `  StrictHostKeyChecking no`,
+      `  UserKnownHostsFile /dev/null`,
+      `  BatchMode yes`,
+      `  LogLevel ERROR`,
+      "",
+    );
+  }
+  fs.writeFileSync(file, lines.join("\n"));
 }
 
 /**

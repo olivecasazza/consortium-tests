@@ -48,7 +48,7 @@
 
 import { createKernel, fetchDistro, encodeSnapshot } from "unkernel";
 import { guestPeerAddress } from "./hostfwd.mjs";
-import { newNetStack, startShards } from "./shards.mjs";
+import { newNetStack, startShards, writeSshConfig } from "./shards.mjs";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
@@ -189,23 +189,7 @@ async function verifyGuest(guest) {
 
 function writeInventory(outDir, guests, sshKeyPath) {
   fs.mkdirSync(outDir, { recursive: true });
-  const sshConfigLines = [];
-  for (const g of guests) {
-    sshConfigLines.push(
-      `Host wasm${g.index + 1}`,
-      `  HostName 127.0.0.1`,
-      `  Port ${g.hostPort}`,
-      `  User root`,
-      `  IdentityFile ${path.resolve(sshKeyPath)}`,
-      `  IdentitiesOnly yes`,
-      `  StrictHostKeyChecking no`,
-      `  UserKnownHostsFile /dev/null`,
-      `  BatchMode yes`,
-      `  LogLevel ERROR`,
-      "",
-    );
-  }
-  fs.writeFileSync(path.join(outDir, "ssh_config"), sshConfigLines.join("\n"));
+  writeSshConfig(path.join(outDir, "ssh_config"), guests, sshKeyPath);
 
   const inventoryLines = [
     `seed = "wasm1"`,
