@@ -6,8 +6,8 @@ QEMU microVMs) and `vm-gpu/`: N aarch64 Linux guests booted by
 straight to WebAssembly, with a real MMU and an aarch64 CPU emulator
 (`kwemu`) for user space — as in-process wasm instances inside one Node
 process. It needs no QEMU, no KVM, no HVF and no VM-capable host: the guests
-are wasm linear memory. (The host every number below was taken on does have
-`/dev/kvm` — fanout64 ran on it for the comparison — but nothing in
+are wasm linear memory. (Both hosts the numbers below were taken on have
+`/dev/kvm`, because fanout64 ran on them for the comparison; nothing in
 fanout-wasm uses it.)
 
 Two drivers share the fleet:
@@ -15,15 +15,14 @@ Two drivers share the fleet:
 - `swarm.mjs` (`nix run .#fanout-wasm`) brings N guests up with sshd and
   verifies them; with `--up` it stays resident so `claw`/`cast` can fan
   out into it over real SSH. Guest writes stay in memory.
-- `closure-bench.mjs` (`nix run .#fanout-wasm-closure`) gives every guest a
-  real ext4 disk and relays a payload log2-fanout across the fleet onto it
-  — fanout64's `deployment_s` measurement, on this fleet.
+- `closure-bench.mjs` (`nix run .#fanout-wasm-closure`) is fanout64's
+  closure-distribution benchmark on this fleet: a real Nix store path,
+  relayed log2-fanout with fanout64's own per-hop command into every
+  guest's Nix store on a real ext4 disk.
 
-**This does not replace fanout64.** fanout64 relays a real Nix store path
-with `nix copy` onto nixpkgs-built, glibc guests' own stores. These guests
-are Alpine (musl): fanout64's glibc `hello` would not run here unmodified,
-so `closure-bench.mjs` relays a byte-for-byte size-matched bundle instead
-(see "Head-to-head"). Same bytes over the wire, not the same work per hop.
+**This does not replace fanout64.** It measures the same thing on a fleet
+that needs no virtualization, and on the same host it comes up faster and
+distributes a closure several times slower (see "Head-to-head").
 
 ## Real inbound networking, not a side channel
 
@@ -85,7 +84,8 @@ subnet. Each guest gets a synthetic address *outside* it
 dialing one opens the same active-open flow `hostfwd.mjs` uses for host
 connections, into the target guest's own `NetStack`, and bridges the two
 flows directly — no real socket in the middle. `swarm.mjs` verifies it with
-a real byte exchange between two guests (`guest_to_guest_verified`).
+a real byte exchange between two guests (`guest_to_guest_verified`), and
+`closure-bench.mjs` runs every relay hop over it.
 
 Two traps on the way, both worth recording: every guest's *own* address is
 `10.0.2.15`, so dialing that from guest A reaches guest A, not guest B; and
@@ -97,24 +97,25 @@ bytes.
 An inline unkernel guest runs on the thread that created it, and unkernel's
 own `worker: true` only takes a serializable network *spec*
 (`worker-host.ts`, `checkWorkerOptions`), so it cannot carry the custom
-`NetStack` this harness needs. `swarm.mjs` therefore runs every guest on
-Node's main thread. `closure-bench.mjs` shards the fleet across its own
-`worker_threads` instead (default: one per host core): each worker restores
-its slice of the guests inline with their own `NetStack`s, a guest-to-guest
-hop within a worker is the in-process bridge, and a hop between workers is
-the same bridge opened on the worker that owns the target guest, with the
-dialing guest's side proxied over a `MessagePort` — still no real socket.
-The kernel is compiled once, by the capture guest, and the compiled
-`WebAssembly.Module` is handed to every worker.
+`NetStack` this harness needs. Both drivers therefore shard the fleet across
+their own `worker_threads` (`shards.mjs`; default: one per host core, guest
+i on worker i mod workers). Each worker restores its guests inline with
+their own `NetStack`s; a guest-to-guest hop within a worker is the
+in-process bridge, and a hop between workers is the same bridge opened on
+the worker that owns the target guest, with the dialing guest's side
+proxied over a `MessagePort` — still no real socket. The kernel is compiled
+once, by the capture guest, and the compiled `WebAssembly.Module` is handed
+to every worker.
 
 ## How `swarm.mjs` works
 
 1. **Capture.** Boot one guest, `apk add openssh-server`, bake the fixture
    public key into `/root/.ssh/authorized_keys`, start `sshd`, then
    `vm.snapshot()`.
-2. **Restore.** Decode that snapshot N times, each with its own `NetStack`
-   and its own `hostfwd.mjs` forward (host port `23100+i` → guest port 22).
-3. **Verify**, the same three properties fanout64 checks, over `vm.exec`: a
+2. **Restore** the snapshot N times across the workers, each guest with its
+   own `NetStack` and `hostfwd.mjs` forward (host port `23100+i` → guest
+   port 22).
+3. **Verify**, the same three properties fanout64 checks, over `exec`: a
    durable per-node write/read-back (`payload_verified`), distinct nonces
    across nodes (`state_isolation_verified`), and distinct
    `/proc/sys/kernel/random/uuid` draws (`entropy_isolation_verified`) —
@@ -129,99 +130,109 @@ The kernel is compiled once, by the capture guest, and the compiled
    ```
 
    Run against the built `claw` binary: 8 distinct
-   `/proc/sys/kernel/random/uuid` values back, exit 0, and each guest's own
-   `/proc/net/tcp` showed the established connection from `10.0.2.254`.
+   `/proc/sys/kernel/random/uuid` values back, exit 0.
 
 ## How `closure-bench.mjs` works
 
 1. **Capture**, on the main thread: one guest with a disk attached
-   (`golden.img`, unkernel's `FileDisk`). Inside it: `apk add e2fsprogs`,
-   `mkfs.ext4 /dev/wdb`, mount at `/mnt/store`, and start a relay receiver
-   (`nc -lk -e`) that writes an incoming bundle, syncs it, renames it into
-   place, syncs again, and only then answers `ok`. Snapshot. Every guest
-   comes back from that snapshot with the filesystem mounted and the
-   receiver listening — as fanout64's guests come back with sshd running.
+   (`golden.img`, unkernel's `FileDisk`), formatted ext4 and mounted at
+   `/nix`, with Nix (Alpine community's package), sshd, the fixture key
+   pair, and host-key checking off for peers. Snapshot. Every guest comes
+   back from it with its store mounted and sshd running — as fanout64's
+   guests come back from their snapshot.
 2. **Restore** N guests across the workers, each with its own clone of
    `golden.img`. A restore's disks must report exactly the write generation
    and `stamp` (size + mtime, to the nanosecond) the snapshot recorded, so
    each clone gets the bytes, the write-generation sidecar, and the mtime
-   via one `touch -r` for all clones — `fs.utimesSync` only has millisecond
-   precision and fails the check.
-3. **Deploy**: deliver the bundle to guest 0 over `vm.exec`'s stdin, then
-   relay guest-to-guest, log2-fanout (round r: every node that has it sends
-   to node i + 2^r). One hop is one exec on the sender, which returns `ok`
-   only once the bundle is durable on the peer's disk.
-4. **Verify** every node in one exec: the launcher's exact output, the
-   filler's exact hash, and that `/mnt/store` really is ext4 on `/dev/wdb`,
-   not tmpfs — fanout64's own bar, since `sync` on tmpfs proves nothing.
+   via `touch -r` — `fs.utimesSync` only has millisecond precision and
+   fails the check. The images live on `/dev/shm` when it has room and are
+   cloned hole-preserving (`cp --sparse=always`); see "What was slow".
+3. **Deploy**: the host `nix copy`s the store path into guest 0 over
+   `ssh-ng`, through guest 0's SSH forward. Then relay log2-fanout (round
+   r: every node that has it copies to node i + 2^r), each hop exactly
+   fanout64's relay command (consortium-nix `cascade_executor.rs`), run on
+   the source guest:
+
+   ```sh
+   nix copy --no-check-sigs --to ssh-ng://root@<target> <store path>
+   ```
+4. **Verify** every node in one exec: the binary's exact output
+   (`--expect-stdout`), the path valid in that node's store with the NAR
+   hash the host has, and `/nix` really ext4 on `/dev/wdb`, not tmpfs.
+
+The payload has to run on Alpine (musl) aarch64 guests whatever the host
+is, so the flake app passes nixpkgs' static aarch64 `hello`
+(`legacyPackages.aarch64-linux.pkgsStatic.hello`, from the binary cache;
+NAR 330,920 bytes). fanout64 copies the glibc `hello` for its own guests
+(NAR 279,624 bytes). Each is one store path with nothing else to copy:
+fanout64's dependencies are already in its guests' immutable store, and the
+static build has none.
 
 ## Head-to-head vs fanout64
 
-Same host (24 cores, 60 GiB RAM), shared and busy: other workloads held the
-1-minute load average between 22.8 and 47.1 during these runs, which slows
-both harnesses. The harnesses were run interleaved — run *i* of each size
-for every harness back to back — so they saw the same conditions. Median of
-3 per cell, min–max in parentheses. `closure-bench.mjs` records the load at
-the start of each run (`host_load_1m`).
+On hp02, a nixlab worker otherwise idle (1-minute load 0.76 before the
+first run): Xeon E5-2650 v3, 40 hardware threads, 62 GiB RAM, KVM, rotational
+RAID storage. Both harnesses run interleaved — run *i* of each size back to
+back — 3 runs per size, median with min–max. The load average during the
+runs (1.6–15.1) is the harnesses' own: it lags the previous run.
 
-**Size-matched deployment.** fanout64 copies one store path per hop
-(`hello-2.12.3`, NAR 279,624 bytes; its closure dependencies are already in
-the guest's immutable store); `closure-bench.mjs --data-kib 273` relays a
-279,631-byte bundle. Load 29.7–44.5.
+| N  | fanout64 readiness | wasm `closure-bench` readiness | wasm `swarm` readiness | fanout64 deployment | wasm deployment |
+|----|--------------------|--------------------------------|------------------------|---------------------|-----------------|
+| 8  | 2.264 s (2.243–2.298) | 0.868 s (0.830–0.877) | 0.598 s (0.596–0.599) | 1.931 s (1.910–1.955) | 12.830 s (12.819–12.973) |
+| 32 | 2.313 s (2.309–2.448) | 1.373 s (1.207–2.048) | 0.933 s (0.918–1.041) | 3.079 s (3.056–3.121) | 20.792 s (20.668–20.885) |
+| 64 | 2.928 s (2.911–2.948) | 1.965 s (1.882–2.004) | 1.279 s (1.252–1.466) | 4.330 s (4.306–4.360) | 28.691 s (28.402–28.955) |
 
-| N  | fanout64 readiness | wasm readiness | fanout64 deployment | wasm deployment |
-|----|--------------------|----------------|---------------------|-----------------|
-| 8  | 1.822 s (1.813–1.871) | 0.413 s (0.407–0.437) | 1.260 s (1.211–1.271) | 0.268 s (0.258–0.341) |
-| 32 | 2.572 s (2.558–2.774) | 0.964 s (0.945–1.484) | 2.140 s (2.119–2.198) | 0.557 s (0.541–0.627) |
-| 64 | 3.977 s (3.966–4.156) | 1.240 s (1.212–1.732) | 3.179 s (3.152–3.425) | 0.917 s (0.833–1.098) |
+(`swarm` was measured in an earlier interleaved batch on the same host;
+fanout64's medians in that batch were within 2 % of these for readiness and
+within 5.3 % for deployment.)
 
-**Readiness, all three.** A separate interleaved batch (wasm-closure with a
-64 KiB bundle here; readiness does not depend on it). Load 22.8–47.1.
+What this shows:
 
-| N  | fanout64 | wasm, `closure-bench.mjs` (disk, sharded) | wasm, `swarm.mjs` (no disk, main thread) |
-|----|----------|--------------------------------------------|-------------------------------------------|
-| 8  | 1.872 s | 0.423 s | 0.368 s |
-| 32 | 2.817 s | 1.111 s | 1.436 s |
-| 64 | 4.225 s | 1.320 s | 2.802 s |
-
-What these do and do not show:
-
-- **Same bytes, not the same work.** A fanout64 hop is `nix copy` over SSH
-  (NAR serialization, encryption, store-path registration) on 1-vCPU,
-  512 MiB guests, judged afterwards by `cast cascade verify`. A wasm hop is
-  plain TCP into a receiver that writes, syncs and renames one file, on
-  160 MiB guests. The wasm number is lower partly because it does less.
-- **This host flatters neither.** fanout64 on its usual quiet 128-core host
-  reports 0.466 s readiness and 2.45 s deployment at 64 nodes
-  (`doc/fanout64.md`) — far better readiness than anything measured here.
-  fanout-wasm has not been run there.
-- **`swarm.mjs` is the slow one at scale** because it keeps every guest on
-  one thread; at 32 and 64 guests the disk-backed, sharded `closure-bench`
-  comes up faster than the diskless `swarm`. Sharding `swarm.mjs` the same
-  way is the obvious next change; not done here.
+- **Readiness: wasm wins**, 1.5–2.6× with a disk per guest, 2.3–3.9× without
+  one.
+- **Deployment, the same work per hop: fanout64 wins, ~6.6× at 64 nodes.**
+  wasm's host-to-seed copy takes ~2.0–2.3 s and each relay round ~3.1–3.6 s
+  on this host. A hop starts `nix`, an SSH session and a remote
+  `nix-daemon`, and in these guests all of that is aarch64 user space under
+  kwemu's emulation; in fanout64 it runs natively under KVM. Measured on a
+  faster host, one hop broke down into ~0.3–0.5 s of Nix client startup,
+  ~0.65–1.3 s of SSH handshake and ~1 s more to start the remote daemon —
+  process startup and key exchange, not the 331 KB payload.
+- **fanout64 does more per hop, not less.** Its seed runs `cascade-copy`,
+  which reaches every non-seed source over SSH to issue the copy, and its
+  run ends with `cast cascade verify` over the relay trace; wasm issues each
+  hop with an `exec` and verifies each node directly.
+- **This is not fanout64's usual host.** Its 128-core host reports 0.466 s
+  readiness and 2.45 s deployment at 64 (`doc/fanout64.md`); hp02's older,
+  slower cores are where both harnesses were measured here.
 
 ### What was slow, and what wasn't
 
-An earlier version of `closure-bench.mjs` measured 0.898 / 3.682 / 8.428 s
-readiness and 1.545 / 4.474 / 9.588 s deployment at 8 / 32 / 64 guests, and
-this doc blamed per-guest disk cloning. That was never measured, and it was
-wrong. Measured, step by step:
+Earlier versions of this harness published slower numbers and blamed the
+wrong things. Measured step by step instead:
 
-- **Disk cloning**: ~0.25 ms per guest. `golden.img` is sparse (4.5 MB used
-  of 64 MiB) and the copy is cheap. What cost time was spawning one `touch`
-  per guest, serially (~15 ms each); one `touch` for all clones fixed it.
-- **The relay protocol**: each hop started a fresh listener behind a fixed
-  `sleep 0.2`, polled the receiver's file size with repeated execs, then
-  synced in another — ~0.3 s per hop in listener setup alone. The receiver
-  baked into the snapshot made a hop 14–22 ms (measured, 3 hops).
-- **One thread**: with every guest on the main thread, a 64-guest run
-  saturated it (7.3 s of CPU in ~9 s of wall time) while 23 cores idled.
-  Sharding across workers took 64-guest deployment from 3.94 s to 0.78 s.
-- **Compiling the kernel per worker**: handing every worker the capture's
+- **Disk cloning depends on the host's filesystem.** `golden.img` is a
+  sparse 512 MiB file with a few MB of data. On a btrfs host
+  `fs.copyFileSync` cloned it in ~0.25 ms; on hp02's rotational volume the
+  same call wrote every hole out, ~1 s per guest — 52–66 s of readiness at
+  64 guests, all of it cloning. Moving the images to `/dev/shm` (what
+  fanout64 does with its per-guest overlays, for the same reason) and
+  cloning hole-preserving took cloning to 0.04–0.08 s and readiness at 64
+  guests to 1.97 s.
+  As in fanout64, "durable" therefore means durable at the guest's block
+  layer: a sync reaches the host file backing the guest's disk, and that
+  file is in host RAM.
+- **One thread.** With every guest on Node's main thread, a 64-guest run
+  saturated it (7.3 s of CPU in ~9 s of wall time) while the other cores
+  idled. Sharding across workers fixed that for both drivers; `swarm.mjs`'s
+  64-guest readiness went from 1.99–4.27 s on one worker to 1.36–1.42 s on
+  24 (on a 24-core host).
+- **Compiling the kernel per worker.** Handing every worker the capture's
   compiled module took 64-guest readiness from ~2.1 s to ~1.3 s.
-
-The earlier numbers were also taken without recording host load, on the
-same busy host; every number above was.
+- **The relay protocol.** An earlier version relayed a raw bundle
+  over TCP, starting a fresh listener per hop behind a fixed `sleep 0.2`
+  and polling for completion (~0.3 s per hop in setup alone). That relay is
+  gone; hops are now fanout64's `nix copy`.
 
 ## What this buys, and what it still doesn't
 
@@ -230,29 +241,29 @@ same busy host; every number above was.
   architecture — every guest here is the same aarch64 image regardless of
   host architecture.
 - Runs inside a plain container with no nested virtualization.
+- Faster bring-up than fanout64 on the same host (above).
 - **Real inbound TCP**, reachable by any tool that speaks SSH — not a
   vsock side channel only this process can bridge.
 - **Real guest-to-guest TCP**, within and across worker threads.
-- **A real writable disk per guest** through unkernel's public
-  `BlockDevice`/`FileDisk` API, no fork needed — ext4 on a block device,
-  not tmpfs.
+- **A real Nix store per guest** on a writable ext4 disk, through
+  unkernel's public `BlockDevice`/`FileDisk` API, no fork needed.
 
 **Costs — why this stays a separate, experimental tier:**
-- **Not a Nix closure.** Alpine/musl guests cannot run fanout64's glibc
-  payload, and nothing here exercises `nix copy` or a Nix store.
-- **`swarm.mjs` is single-threaded** (see above).
+- **Emulated user space makes per-process work slow.** Closure distribution
+  with real `nix copy` hops is ~6.6× slower than fanout64 on the same host
+  (above). Anything that starts many short-lived processes or does
+  public-key crypto in the guest pays the same tax.
 - **aarch64 user space only, emulated.** Confirmed against unkernel's own
   README: the kernel itself runs as native wasm (not emulated), and only
   aarch64 *user* programs run through kwemu, an aarch64 CPU JIT linked into
-  the kernel. Fine for SSH/orchestration-shaped work; CPU-heavy guest work
-  is slower than native.
+  the kernel. Payloads have to be built for aarch64 (musl) to run.
 - **Not hermetic.** `flake.nix`'s `fanoutWasmDeps` fetches `unkernel` once,
   in the Nix sandbox, as a hash-pinned fixed-output derivation, so neither
   app runs `npm install`. But capture runs `apk add` inside a fresh guest
-  on every invocation (`openssh-server`, and `e2fsprogs` for
-  `closure-bench`), confirmed by running with the Alpine distro image
-  already cached and the network blocked — it fails. Both stay flake
-  **apps**, not **checks**.
+  on every invocation (`openssh-server`; plus `e2fsprogs`, `nix` from
+  Alpine's community repository and `openssh-client` for `closure-bench`),
+  confirmed by running with the Alpine distro image already cached and the
+  network blocked — it fails. Both stay flake **apps**, not **checks**.
 - Licensing: confirmed via `npm view unkernel license` and the shipped
   `LICENSE` file — `MIT AND GPL-2.0-only` (SDK/CLI MIT, the compiled
   kernel GPL-2.0) — compatible to vendor, same shape as Linux itself.
@@ -267,18 +278,21 @@ same busy host; every number above was.
 ```sh
 nix run .#fanout-wasm -- --count 8                          # boot, verify, report JSON, exit
 nix run .#fanout-wasm -- --count 32 --up --out-dir /tmp/fw  # stay resident for external fanout
-nix run .#fanout-wasm-closure -- --count 64 --data-kib 273  # real disks + log2-fanout relay
+nix run .#fanout-wasm-closure -- --count 64                 # real Nix stores + log2-fanout nix copy
 ```
 
-`swarm.mjs`'s flags: `--count`, `--mem-mib`, `--distro`, `--base-port`,
-`--ssh-key`, `--up`, `--out-dir`, `--startup-deadline`. Exit code 0 only
-when every guest passed every check; any failure, or exceeding
-`--startup-deadline`, exits 1 with the same JSON report naming which guest
-and which check failed.
+`swarm.mjs`'s flags: `--count`, `--workers` (default: host cores),
+`--mem-mib`, `--distro`, `--base-port`, `--ssh-key`, `--up`, `--out-dir`,
+`--startup-deadline`. Exit code 0 only when every guest passed every check;
+any failure, or exceeding `--startup-deadline`, exits 1 with the same JSON
+report naming which guest and which check failed.
 
-`closure-bench.mjs`'s flags: `--count`, `--workers` (default: host cores),
-`--mem-mib`, `--disk-mib`, `--data-kib` (filler payload size), `--distro`.
-Same exit code convention; `closure_verified` in its report is the
-per-guest analog of `payload_verified` above, and `failures` (when present)
-names which guest and why — a hash mismatch, a wrong launcher exit code or
-output, or `/mnt/store` turning out not to be real ext4-on-`/dev/wdb`.
+`closure-bench.mjs`'s flags: `--count`, `--workers`, `--mem-mib` (default
+512, fanout64's guest size), `--disk-mib`, `--distro`, `--base-port`,
+`--ssh-key`, `--store-path`, `--binary` (default `bin/hello`),
+`--expect-stdout` (`\n` decodes to a newline). The flake app supplies
+`--store-path` and `--expect-stdout`. Same exit code convention;
+`closure_verified` counts nodes that passed, and `failures` names which
+node and why — wrong output, a store path that isn't valid with the host's
+NAR hash, or `/nix` not being real ext4 on `/dev/wdb`. The report also
+records `disk_dir`, `host_load_1m`, `host_to_seed_s` and `relay_s`.

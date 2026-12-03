@@ -145,10 +145,10 @@
           # fetched input in this flake) — so the app's own script no longer
           # runs `npm install` at every invocation. What this does NOT make
           # hermetic: the SDK's first-use download of the Alpine distro
-          # image, and `apk add --no-cache openssh-server`, which this
-          # harness's capture step runs inside a *fresh guest* on every
-          # single invocation (see doc/fanout-wasm.md) — both still need the
-          # network every run, which is why this stays an app, not a check.
+          # image, and the `apk add` steps both drivers' capture runs inside
+          # a *fresh guest* on every single invocation (see
+          # doc/fanout-wasm.md) — those still need the network every run,
+          # which is why these stay apps, not checks.
           fanoutWasmDeps = pkgs.buildNpmPackage {
             pname = "consortium-fanout-wasm-deps";
             version = "0.0.0";
@@ -180,20 +180,24 @@
             '';
           };
 
-          # The closure-distribution analog doc/fanout-wasm.md's benchmark
-          # section flags as missing: a real multi-part payload, relayed
-          # log2-fanout, onto a REAL persistent disk per guest (unkernel's
-          # FileDisk) -- not a literal Nix closure (these guests run
-          # Alpine/musl; fanout64's glibc `hello` would not run here
-          # unmodified), but the same shape of property under test. See
+          # fanout64's closure-distribution benchmark on the fanout-wasm
+          # fleet: a real store path relayed log2-fanout with fanout64's own
+          # per-hop command (`nix copy --no-check-sigs --to ssh-ng://...`),
+          # into each guest's Nix store on a real ext4 disk (unkernel's
+          # FileDisk). The guests are Alpine/musl aarch64 whatever the host,
+          # so the payload is the static aarch64 `hello` from the binary
+          # cache, not fanout64's glibc one. See
           # nix/fanout-wasm/closure-bench.mjs's header for the full design.
+          wasmClosurePayload = nixpkgs.legacyPackages.aarch64-linux.pkgsStatic.hello;
           fanoutWasmClosure = pkgs.writeShellApplication {
             name = "fanout-wasm-closure";
             runtimeInputs = [
               pkgs.nodejs_24
               pkgs.coreutils
+              pkgs.nix
+              pkgs.openssh
             ];
-            meta.description = "Relay a real multi-part payload log2-fanout across unkernel wasm microVMs onto a real per-guest disk";
+            meta.description = "Relay a real Nix store path log2-fanout across unkernel wasm microVMs with nix copy over ssh-ng";
             text = ''
               workdir=$(mktemp -d)
               trap 'rm -rf "$workdir"' EXIT
@@ -201,7 +205,10 @@
               cp -r ${fanoutWasmDeps}/node_modules "$workdir"/node_modules
               chmod -R u+w "$workdir"
               cd "$workdir"
-              exec node closure-bench.mjs "$@"
+              exec node closure-bench.mjs \
+                --store-path ${wasmClosurePayload} \
+                --expect-stdout 'Hello, world!\n' \
+                "$@"
             '';
           };
           # Skill catalog harvested from the pinned context-engineering-kit.
@@ -252,7 +259,7 @@
           apps.fanout-wasm-closure = {
             type = "app";
             program = lib.getExe fanoutWasmClosure;
-            meta.description = "Relay a real multi-part payload log2-fanout across unkernel wasm microVMs onto a real per-guest disk";
+            meta.description = "Relay a real Nix store path log2-fanout across unkernel wasm microVMs with nix copy over ssh-ng";
           };
 
           # Launcher safety tests. The benchmark itself needs KVM, but its

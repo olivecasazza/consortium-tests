@@ -19,20 +19,16 @@
 // its NIC, not a tunnel. See hostfwd.mjs's header for exactly how and
 // doc/fanout-wasm.md for the design writeup.
 //
-// This is why guests here do not use `worker: true` (one OS thread per
-// guest): a custom NetDevice is a live JS object (sockets, timers, byte
-// queues) that cannot cross a Worker boundary, and unkernel's worker mode
-// only accepts a plain, serializable net *spec*, reconstructing its own
-// (backend-only, outbound-only) NetStack inside the worker where we have
-// no reach. Restoring on the main thread trades some bring-up parallelism
-// for real networking; see doc/fanout-wasm.md for the measured cost.
+// Guests run across Node worker_threads (shards.mjs), not all on the main
+// thread and not with unkernel's own `worker: true`, which cannot carry
+// the NetStack hostfwd.mjs needs; see shards.mjs's header.
 //
 // Flow:
 //   1. Boot one guest ("capture"), install and start sshd, bake in the
 //      fixture public key, then snapshot it (memory only; disks are not
 //      used, so nothing here touches /nix or a Nix store).
-//   2. Restore the snapshot N times concurrently, each its own NetStack and
-//      hostfwd rule (host port basePort+i -> guest port 22).
+//   2. Restore the snapshot N times across the workers, each guest with its
+//      own NetStack and hostfwd rule (host port basePort+i -> guest port 22).
 //   3. Verify every guest the same way nix/fanout-vms does: a durable
 //      per-node write/sync/read-back (payload_verified), distinct nonces
 //      across nodes (state_isolation_verified — VM i's write must be
@@ -46,13 +42,14 @@
 //      fan out into it exactly as it would into any other inventory, over
 //      a real `ssh` TCP connection all the way to the guest's sshd.
 //
-// Needs network at run time: unkernel's package and Alpine's apk packages
-// are fetched from the internet (see doc/fanout-wasm.md for why this is an
-// `app`, not a `check`).
+// Needs network at run time: capture `apk add`s inside the guest, and the
+// SDK downloads Alpine's distro image on first use (see doc/fanout-wasm.md
+// for why this is an `app`, not a `check`).
 
-import { createKernel, fetchDistro, encodeSnapshot, decodeSnapshot, NetStack } from "unkernel";
-import { directBackend } from "unkernel/node";
-import { forwardToGuest, withGuestPeers, guestPeerAddress } from "./hostfwd.mjs";
+import { createKernel, fetchDistro, encodeSnapshot } from "unkernel";
+import { guestPeerAddress } from "./hostfwd.mjs";
+import { newNetStack, startShards } from "./shards.mjs";
+import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -67,6 +64,7 @@ function parseArgs(argv) {
     up: false,
     outDir: null,
     startupDeadlineS: 30,
+    workers: os.availableParallelism(),
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -80,6 +78,7 @@ function parseArgs(argv) {
       case "--up": args.up = true; break;
       case "--out-dir": args.outDir = next(); break;
       case "--startup-deadline": args.startupDeadlineS = Number(next()); break;
+      case "--workers": args.workers = Number(next()); break;
       default:
         console.error(`unknown argument: ${a}`);
         process.exit(2);
@@ -93,24 +92,15 @@ function parseArgs(argv) {
     console.error("--up requires --out-dir");
     process.exit(2);
   }
+  if (!Number.isInteger(args.workers) || args.workers < 1) {
+    console.error("--workers must be a positive integer");
+    process.exit(2);
+  }
   return args;
 }
 
 function nowMs() {
   return performance.now();
-}
-
-function newNetStack(peers = new Map()) {
-  // hostLoopback: true so the guest's own gateway address (10.0.2.2) also
-  // reaches the host's 127.0.0.1 for its outbound connections (apk's
-  // mirrors go out over the real backend regardless; this only affects
-  // traffic the guest itself addresses at the gateway). `peers` (shared
-  // across every guest, filled in as each one comes up in bringUpOne)
-  // bridges a dial to another guest's guestPeerAddress() straight into
-  // that guest's own NetStack instead of out over the real backend — see
-  // hostfwd.mjs's header for why that address has to sit outside
-  // 10.0.2.0/24.
-  return new NetStack({ backend: withGuestPeers(directBackend(), peers), hostLoopback: true });
 }
 
 async function captureSshGuest({ distro, memMiB, pubkey }) {
@@ -131,19 +121,8 @@ async function captureSshGuest({ distro, memMiB, pubkey }) {
   }
   let snapBytes;
   await cap.snapshot({ commit: (snap) => { snapBytes = encodeSnapshot(snap); } });
-  return snapBytes;
-}
-
-async function bringUpOne({ index, snapBytes, distro, basePort, peers }) {
-  const t0 = nowMs();
-  const snap = decodeSnapshot(snapBytes);
-  const netStack = newNetStack(peers);
-  const vm = await createKernel({ distro, restore: snap, net: netStack });
-  const hostPort = basePort + index;
-  const server = forwardToGuest(netStack, { hostPort, guestPort: 22 });
-  peers.set(guestPeerAddress(index), netStack);
-  const bootMs = nowMs() - t0;
-  return { index, vm, server, hostPort, bootMs };
+  // The capture's compiled kernel, handed to every worker as-is.
+  return { snapBytes, kernelModule: cap.module };
 }
 
 // Guest-to-guest, over the same real network stack, not a second channel:
@@ -160,7 +139,7 @@ async function bringUpOne({ index, snapBytes, distro, basePort, peers }) {
 const GUEST_TO_GUEST_PORT = 9009;
 async function verifyGuestToGuest(guestA, guestB) {
   const nonce = crypto.randomBytes(16).toString("hex");
-  const listen = await guestB.vm.exec(
+  const listen = await guestB.exec(
     "sh",
     ["-c", `rm -f /tmp/g2g-received; (nc -l -p ${GUEST_TO_GUEST_PORT} > /tmp/g2g-received 2>/tmp/g2g.log &); sleep 0.2`],
     { user: "root" },
@@ -169,7 +148,7 @@ async function verifyGuestToGuest(guestA, guestB) {
     return { ok: false, reason: `starting listener on guest ${guestB.index} failed (exit ${listen.exitCode}): ${listen.stdout}${listen.stderr}` };
   }
   const peerAddr = guestPeerAddress(guestB.index);
-  const send = await guestA.vm.exec(
+  const send = await guestA.exec(
     "sh",
     ["-c", `printf '%s' '${nonce}' | nc -w3 ${peerAddr} ${GUEST_TO_GUEST_PORT}`],
     { user: "root" },
@@ -178,14 +157,14 @@ async function verifyGuestToGuest(guestA, guestB) {
     return { ok: false, reason: `guest ${guestA.index} -> ${peerAddr} (guest ${guestB.index}) failed (exit ${send.exitCode}): ${send.stdout}${send.stderr}` };
   }
   await new Promise((resolve) => setTimeout(resolve, 300));
-  const read = await guestB.vm.exec("sh", ["-c", "cat /tmp/g2g-received"], { user: "root" });
+  const read = await guestB.exec("sh", ["-c", "cat /tmp/g2g-received"], { user: "root" });
   if (read.stdout !== nonce) {
     return { ok: false, reason: `guest ${guestA.index} -> guest ${guestB.index}: wrote ${nonce}, guest ${guestB.index} received ${JSON.stringify(read.stdout)}` };
   }
   return { ok: true };
 }
 
-// The three checks nix/fanout-vms makes on every node, over vm.exec rather
+// The three checks nix/fanout-vms makes on every node, over exec rather
 // than ssh (the host-fwd listener exists for external tools; the harness's
 // own verification does not need the extra TCP hop).
 async function verifyGuest(guest) {
@@ -197,7 +176,7 @@ async function verifyGuest(guest) {
     "echo ---",
     "cat /proc/sys/kernel/random/uuid",
   ].join(" && ");
-  const r = await guest.vm.exec("sh", ["-c", script], { user: "root" });
+  const r = await guest.exec("sh", ["-c", script], { user: "root" });
   if (r.exitCode !== 0) {
     return { index: guest.index, ok: false, reason: `exec failed (exit ${r.exitCode}): ${r.stderr}` };
   }
@@ -252,31 +231,34 @@ async function main() {
   fs.chmodSync(args.sshKey, 0o600);
 
   const deadline = nowMs() + args.startupDeadlineS * 1000;
-  const report = { count: args.count, mem_mib: args.memMiB, distro: args.distro };
+  const nWorkers = Math.min(args.workers, args.count);
+  const report = { count: args.count, workers: nWorkers, mem_mib: args.memMiB, distro: args.distro, host_load_1m: os.loadavg()[0] };
 
   const t0 = nowMs();
   const distro = await fetchDistro(args.distro);
   report.fetch_distro_s = (nowMs() - t0) / 1000;
 
   const capT0 = nowMs();
-  const snapBytes = await captureSshGuest({ distro, memMiB: args.memMiB, pubkey });
+  const { snapBytes, kernelModule } = await captureSshGuest({ distro, memMiB: args.memMiB, pubkey });
   report.capture_s = (nowMs() - capT0) / 1000;
   report.snapshot_kib = Math.round(snapBytes.length / 1024);
 
   const upT0 = nowMs();
-  const peers = new Map();
-  const guests = await Promise.all(
-    Array.from({ length: args.count }, (_, index) =>
-      bringUpOne({ index, snapBytes, distro, basePort: args.basePort, peers }),
-    ),
-  );
+  const { guests, bootMs } = await startShards({
+    nWorkers,
+    count: args.count,
+    distroName: args.distro,
+    kernelModule,
+    snapBytes,
+    guestSpec: (index) => ({ hostPort: args.basePort + index }),
+  });
+  for (const g of guests) g.hostPort = args.basePort + g.index;
   report.readiness_s = (nowMs() - upT0) / 1000;
-  report.per_guest_boot_ms = guests.map((g) => Math.round(g.bootMs));
+  report.per_guest_boot_ms = bootMs;
 
   if (nowMs() > deadline) {
     report.status = "startup_deadline_exceeded";
     console.log(JSON.stringify(report, null, 2));
-    for (const g of guests) g.server.close();
     process.exit(1);
   }
 
@@ -318,17 +300,13 @@ async function main() {
     report.ssh_config = path.join(args.outDir, "ssh_config");
     report.inventory = path.join(args.outDir, "inventory.toml");
     console.log(JSON.stringify(report, null, 2));
-    const shutdown = () => {
-      for (const g of guests) g.server.close();
-      process.exit(0);
-    };
+    const shutdown = () => process.exit(0);
     process.on("SIGTERM", shutdown);
     process.on("SIGINT", shutdown);
     await new Promise(() => {}); // stay resident for external fanout tools
   }
 
   console.log(JSON.stringify(report, null, 2));
-  for (const g of guests) g.server.close();
   process.exit(report.status === "ready" ? 0 : 1);
 }
 
