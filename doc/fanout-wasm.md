@@ -12,14 +12,17 @@ was taken on a plain Linux container with no `/dev/kvm`.
 **This does not replace fanout64.** fanout64 measures how fast a real Nix
 closure spreads across a fleet with its own *writable* on-disk store, over
 a kernel booted (or restored) by a real hypervisor — that is what the
-number in `doc/fanout64.md` is worth. unkernel guests here have no
-*writable* disk (the base image is a real read-only block device; every
-write lands on an ephemeral tmpfs overlay, gone at teardown — see "What
-this buys" below), so they cannot run that benchmark as built today.
-fanout-wasm answers a narrower question: **can `claw`/`cast`'s existing
-SSH fanout reach N independent, isolated Linux shells with less host
-machinery than a microVM needs**, for test swarms where the thing under
-test is the fanout/gather logic itself, not closure distribution.
+number in `doc/fanout64.md` is worth, on nixpkgs-built, glibc guests.
+`swarm.mjs`, this fleet's default driver, keeps every guest's writes in
+ephemeral memory only (see "What this buys" below) — fast, and enough
+for `claw`/`cast`'s existing SSH fanout/gather logic, which is what it
+answers: **can N independent, isolated Linux shells come up with less
+host machinery than a microVM needs.** `closure-bench.mjs`, a second
+driver in this same fleet, adds a real per-guest disk and a real
+multi-part payload relayed log2-fanout onto it — not a literal Nix
+closure (these guests are Alpine/musl; fanout64's glibc payload would
+not run here unmodified), but the same shape of property, see
+"Head-to-head" below for what that one costs.
 
 ## Real inbound networking, not a side channel
 
@@ -151,13 +154,35 @@ on this host (3.5 s at 64 nodes) are worse than its published 0.42-0.97 s
 on its usual host — a hardware difference, not a regression in either
 harness.
 
-The bigger gap: fanout64's `deployment_s` is a real Nix closure relayed
-peer-to-peer onto an on-disk store — the thing fanout64 exists to measure.
-fanout-wasm has no counterpart number here. Guest-to-guest connectivity
-now works (see below), so a closure-shaped benchmark is reachable in
-principle, but nothing building one exists yet. Read this table as a
-readiness-and-isolation comparison only; it says nothing about closure
-distribution, which remains fanout64's alone to measure.
+The bigger gap, now closed: `nix/fanout-wasm/closure-bench.mjs` adds a
+real per-guest disk (unkernel's `FileDisk`, formatted ext4, same public
+block-device API as `NetStack` is for networking — no fork needed there
+either) and relays a real multi-part payload log2-fanout across the
+fleet, over the guest-to-guest bridge above, landing on that disk, not
+memory. Not a literal Nix closure (these guests are Alpine/musl; a
+glibc `hello` built for fanout64's guest would not run here unmodified),
+but the same shape of property: real multi-part content, relayed intact,
+durable on a real disk. Measured here, same machine, median of 3:
+
+| N  | fanout-wasm readiness (disk-backed) | fanout-wasm deployment (closure relay) | fanout64 deployment |
+|----|---------------------------------------|-------------------------------------------|------------------------|
+| 8  | 0.898 s                                | 1.545 s                                    | 1.064 s                 |
+| 32 | 3.682 s                                | 4.474 s                                    | 1.670 s                 |
+| 64 | 8.428 s                                | 9.588 s                                    | 2.520 s                 |
+
+Here fanout64 wins, clearly, and the reason is visible in the readiness
+column: adding a real disk costs fanout-wasm most of its earlier speed
+advantage (0.269/1.005/1.939 s in the table above, without a disk,
+against 0.898/3.682/8.428 s with one) — each guest's restore now
+includes a synchronous host-side file copy (`cloneDisk`, a full
+`diskMiB` read-and-write plus an `fsync`), not just a snapshot decode,
+and that cost was never paid by fanout64's own, already-virtualized
+disk path. The relay itself (`deployment_s` minus the disk-driven
+readiness cost) is fast at every size; the disk-provisioning step, not
+the network relay, is this benchmark's actual bottleneck now — worth
+optimizing (e.g. a `reflink`/CoW clone instead of a full byte copy,
+where the host filesystem supports it) before reading more into these
+numbers than "it works, and the disk clone is where the time goes."
 
 
 ## What this buys, and what it still doesn't
@@ -180,21 +205,28 @@ distribution, which remains fanout64's alone to measure.
   worth recording that the first check of this (`nc -zv`, reporting
   "open" on a shallow probe) was a false positive caught only by checking
   an actual banner; see the earlier note in this doc.
+- **Real persistent, writable disk per guest.** unkernel's public
+  `BlockDevice`/`FileDisk` API (`js/core/block.ts`, `js/node/disk.ts`) —
+  same shape of unlock as `NetStack`, no fork needed — gives each guest
+  a real ext4-on-block-device mount, not tmpfs. `nix/fanout-wasm/
+  closure-bench.mjs` uses it for a real closure-shaped benchmark (see
+  "Head-to-head" above); replicating one golden, formatted disk image
+  per guest exactly (same write-generation, same mtime to the
+  nanosecond — `touch -r`, not `fs.utimesSync`, which only has
+  millisecond precision) is what lets unkernel's own snapshot-disk
+  matching accept each guest's independent clone.
 
 **Costs — why this stays a separate, experimental tier rather than replacing
 fanout64:**
-- **No *persistent* disk wired up, so no closure benchmark yet — not a
-  hard limit of unkernel.** `/proc/mounts` inside a guest shows `/dev/wda`
-  (erofs, read-only) backing the Alpine base image under an overlay whose
-  writable layer is tmpfs — so there *is* a real block device today, it's
-  just read-only, and every write is ephemeral RAM lost on teardown.
-  unkernel's public `BlockDevice`/`FileDisk` API (`js/core/block.ts`,
-  `js/node/disk.ts`) fully supports a writable, snapshot-compatible disk
-  image with its own write-generation tracking — a real Nix-closure
-  benchmark on an actual on-disk store is achievable here, just
-  unattempted. Guest-to-guest connectivity now works (above), so nothing
-  structural blocks building fanout64's multi-hop cascade relay on top of
-  it — just unbuilt.
+- **Disk cloning is now the dominant cost, not the network relay.**
+  Each guest's restore clones the golden disk image byte for byte
+  (`cloneDisk`) before booting — a real, synchronous file copy plus an
+  `fsync`, paid per guest, that swarm.mjs's own (diskless) restores never
+  pay. Measured: readiness goes from 0.269/1.005/1.939 s (no disk, 8/32/
+  64 guests) to 0.898/3.682/8.428 s (with one) — most of fanout-wasm's
+  earlier speed advantage over fanout64. A reflink/CoW clone instead of
+  a full byte copy (where the host filesystem supports it) is the
+  obvious next optimization; not done here.
 - **aarch64 user space only, emulated.** Confirmed against unkernel's own
   README, not just this doc's own wording: the kernel itself runs as
   native wasm (not emulated), and only aarch64 *user* programs run through
@@ -227,6 +259,7 @@ fanout64:**
 ```sh
 nix run .#fanout-wasm -- --count 8                       # boot, verify, report JSON, exit
 nix run .#fanout-wasm -- --count 32 --up --out-dir /tmp/fw   # stay resident for external fanout
+nix run .#fanout-wasm-closure -- --count 32               # real disk + log2-fanout closure relay
 ```
 
 `swarm.mjs`'s flags: `--count`, `--mem-mib`, `--distro`, `--base-port`,
@@ -234,3 +267,10 @@ nix run .#fanout-wasm -- --count 32 --up --out-dir /tmp/fw   # stay resident for
 when every guest passed all three checks; any failure, or exceeding
 `--startup-deadline`, exits 1 with the same JSON report naming which guest
 and which check failed.
+
+`closure-bench.mjs`'s flags: `--count`, `--mem-mib`, `--disk-mib`,
+`--data-kib` (filler payload size), `--distro`, `--base-port`. Same exit
+code convention; `closure_verified` in its report is the per-guest
+analog of `payload_verified` above, and `failures` (when present) names
+which guest and why — a hash mismatch, a wrong launcher exit code or
+output, or `/mnt/store` turning out not to be real ext4-on-`/dev/wdb`.

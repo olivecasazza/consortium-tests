@@ -179,6 +179,31 @@
               exec node swarm.mjs "$@"
             '';
           };
+
+          # The closure-distribution analog doc/fanout-wasm.md's benchmark
+          # section flags as missing: a real multi-part payload, relayed
+          # log2-fanout, onto a REAL persistent disk per guest (unkernel's
+          # FileDisk) -- not a literal Nix closure (these guests run
+          # Alpine/musl; fanout64's glibc `hello` would not run here
+          # unmodified), but the same shape of property under test. See
+          # nix/fanout-wasm/closure-bench.mjs's header for the full design.
+          fanoutWasmClosure = pkgs.writeShellApplication {
+            name = "fanout-wasm-closure";
+            runtimeInputs = [
+              pkgs.nodejs_24
+              pkgs.coreutils
+            ];
+            meta.description = "Relay a real multi-part payload log2-fanout across unkernel wasm microVMs onto a real per-guest disk";
+            text = ''
+              workdir=$(mktemp -d)
+              trap 'rm -rf "$workdir"' EXIT
+              cp -r ${./nix/fanout-wasm}/. "$workdir"/
+              cp -r ${fanoutWasmDeps}/node_modules "$workdir"/node_modules
+              chmod -R u+w "$workdir"
+              cd "$workdir"
+              exec node closure-bench.mjs "$@"
+            '';
+          };
           # Skill catalog harvested from the pinned context-engineering-kit.
           # `$out` is a directory of skill directories whose names equal their
           # SKILL.md `name:` frontmatter value (never the source directory
@@ -208,7 +233,7 @@
         {
 
           packages = {
-            inherit fanout64 fanoutWasm fanoutWasmDeps skills;
+            inherit fanout64 fanoutWasm fanoutWasmDeps fanoutWasmClosure skills;
             fanout64-guest = fanout.runner;
           };
 
@@ -222,6 +247,12 @@
             type = "app";
             program = lib.getExe fanoutWasm;
             meta.description = "Launch N unkernel wasm microVMs and verify SSH fanout into them";
+          };
+
+          apps.fanout-wasm-closure = {
+            type = "app";
+            program = lib.getExe fanoutWasmClosure;
+            meta.description = "Relay a real multi-part payload log2-fanout across unkernel wasm microVMs onto a real per-guest disk";
           };
 
           # Launcher safety tests. The benchmark itself needs KVM, but its
