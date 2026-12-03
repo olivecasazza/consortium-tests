@@ -286,7 +286,7 @@ cast -c /tmp/fw/fleet.json health                    # every guest: ssh + nix st
 
 # hub: Nix's own scheduler, every guest a builder
 nix-build nix/fanout-wasm/build-demo -A root --arg leaves 8 --argstr salt hub \
-  --max-jobs 0 --builders @/tmp/fw/machines
+  --no-out-link --max-jobs 0 --builders @/tmp/fw/machines
 
 # scatter-gather: relay the graph's source to every guest peer-to-peer ...
 src=$(nix-store --add nix/fanout-wasm/build-demo)
