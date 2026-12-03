@@ -139,11 +139,28 @@
           # that runs anywhere Node runs, including a plain container with
           # no nested virtualization.
           #
-          # npm fetches `unkernel` from the registry and the SDK downloads
-          # Alpine's distro image from unkernel's GitHub release on first
-          # use, both over the network, so this builds its node_modules at
-          # run time in a scratch copy rather than in the (network-less)
-          # Nix sandbox — the same reason it is an app, not a check.
+          # npm fetches `unkernel` from the registry; `fanoutWasmDeps` below
+          # does that once, in the Nix sandbox, as a normal fixed-output
+          # derivation (hash-pinned by `npmDepsHash`, same as any other
+          # fetched input in this flake) — so the app's own script no longer
+          # runs `npm install` at every invocation. What this does NOT make
+          # hermetic: the SDK's first-use download of the Alpine distro
+          # image, and `apk add --no-cache openssh-server`, which this
+          # harness's capture step runs inside a *fresh guest* on every
+          # single invocation (see doc/fanout-wasm.md) — both still need the
+          # network every run, which is why this stays an app, not a check.
+          fanoutWasmDeps = pkgs.buildNpmPackage {
+            pname = "consortium-fanout-wasm-deps";
+            version = "0.0.0";
+            src = ./nix/fanout-wasm;
+            npmDepsHash = "sha256-CgTPQYjn0+nvA0I1Cf3YIE9D6x8AmVdh2qtxZ9eP8Gs=";
+            dontNpmBuild = true;
+            installPhase = ''
+              mkdir -p "$out"
+              cp -r node_modules "$out"/node_modules
+            '';
+          };
+
           fanoutWasm = pkgs.writeShellApplication {
             name = "fanout-wasm";
             runtimeInputs = [
@@ -156,9 +173,9 @@
               workdir=$(mktemp -d)
               trap 'rm -rf "$workdir"' EXIT
               cp -r ${./nix/fanout-wasm}/. "$workdir"/
+              cp -r ${fanoutWasmDeps}/node_modules "$workdir"/node_modules
               chmod -R u+w "$workdir"
               cd "$workdir"
-              npm install --no-audit --no-fund >/dev/null
               exec node swarm.mjs "$@"
             '';
           };
@@ -191,7 +208,7 @@
         {
 
           packages = {
-            inherit fanout64 fanoutWasm skills;
+            inherit fanout64 fanoutWasm fanoutWasmDeps skills;
             fanout64-guest = fanout.runner;
           };
 

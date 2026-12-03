@@ -10,14 +10,16 @@ all: the guests are wasm linear memory, and every one of this doc's numbers
 was taken on a plain Linux container with no `/dev/kvm`.
 
 **This does not replace fanout64.** fanout64 measures how fast a real Nix
-closure spreads across a fleet with its own on-disk store, over a kernel
-booted (or restored) by a real hypervisor — that is what the number in
-`doc/fanout64.md` is worth, and unkernel guests have no disk at all (changes
-live in guest memory only), so they cannot run that benchmark. fanout-wasm
-answers a narrower question: **can `claw`/`cast`'s existing SSH fanout reach
-N independent, isolated Linux shells with less host machinery than a
-microVM needs**, for test swarms where the thing under test is the
-fanout/gather logic itself, not closure distribution.
+closure spreads across a fleet with its own *writable* on-disk store, over
+a kernel booted (or restored) by a real hypervisor — that is what the
+number in `doc/fanout64.md` is worth. unkernel guests here have no
+*writable* disk (the base image is a real read-only block device; every
+write lands on an ephemeral tmpfs overlay, gone at teardown — see "What
+this buys" below), so they cannot run that benchmark as built today.
+fanout-wasm answers a narrower question: **can `claw`/`cast`'s existing
+SSH fanout reach N independent, isolated Linux shells with less host
+machinery than a microVM needs**, for test swarms where the thing under
+test is the fanout/gather logic itself, not closure distribution.
 
 ## Real inbound networking, not a side channel
 
@@ -124,11 +126,39 @@ regress bring-up meaningfully: 32 guests at 1.28 s here against 1.09 s with
 — real networking, essentially for free at this scale. RSS is lower than
 the vsock-bridge version too (no extra per-guest Worker thread).
 
-Set against fanout64's 64-node numbers (0.42–0.97 s readiness on a 128-core
-KVM host, `doc/fanout64.md`): comparable readiness at roughly a quarter the
-guest memory and zero virtualization privilege, on a host with no KVM.
-Not reproduced at N=64 here — nothing in the design caps it there (`--count`
-takes up to 512), it just was not run at that size in this pass.
+## Head-to-head vs fanout64, on this same machine
+
+Both harnesses, run back to back, same host (24 vCPU, 60 GiB RAM, `/dev/kvm`
+present — unlike the rest of this doc's numbers, `fanout64` ran locally here
+too, not on its usual 128-core remote target), 3 runs per size, median
+reported (fanout64's own doc does the same, for the same reason: a single
+run on a busy host is not a measurement).
+
+| N  | fanout-wasm readiness (median of 3) | fanout64 readiness (median of 3) | fanout-wasm RSS | fanout64 deployment (median of 3) |
+|----|--------------------------------------|-------------------------------------|-------------------|--------------------------------------|
+| 8  | 0.269 s                               | 1.628 s                              | 868 MiB           | 1.064 s                                |
+| 32 | 1.005 s                               | 2.187 s                              | 2674 MiB          | 1.670 s                                |
+| 64 | 1.939 s                               | 3.501 s                              | 4860 MiB          | 2.520 s                                |
+
+fanout-wasm reaches ready faster at every size on this host — but this is
+not the apples-to-apples comparison it looks like. fanout64's readiness
+already includes real virtualization setup (QEMU launch, virtio devices,
+QMP) that fanout-wasm has nothing equivalent to, and this host has 24
+cores against fanout64's usual 128-core target — at `vcpu = 2` per guest,
+64 fanout64 nodes want 128 host threads (see `doc/fanout64.md`'s own vCPU
+curve), 5.3x oversubscribed here, which is most of why fanout64's numbers
+on this host (3.5 s at 64 nodes) are worse than its published 0.42-0.97 s
+on its usual host — a hardware difference, not a regression in either
+harness.
+
+The bigger gap: fanout64's `deployment_s` is a real Nix closure relayed
+peer-to-peer onto an on-disk store — the thing fanout64 exists to measure.
+fanout-wasm has no counterpart number here. Guest-to-guest connectivity
+now works (see below), so a closure-shaped benchmark is reachable in
+principle, but nothing building one exists yet. Read this table as a
+readiness-and-isolation comparison only; it says nothing about closure
+distribution, which remains fanout64's alone to measure.
+
 
 ## What this buys, and what it still doesn't
 
@@ -141,6 +171,15 @@ takes up to 512), it just was not run at that size in this pass.
 - Runs inside a plain container with no nested virtualization.
 - **Real inbound TCP**, reachable by any tool that speaks SSH — not a
   vsock side channel only this process can bridge.
+- **Real guest-to-guest TCP.** A synthetic address outside each guest's
+  own `/24` (`guestPeerAddress()`, `10.0.3.x`) routes to `withGuestPeers()`
+  instead of being refused as same-subnet; from there it's the exact same
+  active-open bridge `hostfwd.mjs` already uses for host→guest, pointed at
+  a second guest's `NetStack` instead of a real socket. Verified with a
+  real byte exchange (`nc`, not ssh — no guest has another's identity) —
+  worth recording that the first check of this (`nc -zv`, reporting
+  "open" on a shallow probe) was a false positive caught only by checking
+  an actual banner; see the earlier note in this doc.
 
 **Costs — why this stays a separate, experimental tier rather than replacing
 fanout64:**
@@ -153,39 +192,27 @@ fanout64:**
   `js/node/disk.ts`) fully supports a writable, snapshot-compatible disk
   image with its own write-generation tracking — a real Nix-closure
   benchmark on an actual on-disk store is achievable here, just
-  unattempted, the same shape as the guest-to-guest gap below.
-- **Guest-to-guest is still not wired up — verified directly, including a
-  wrong first impression worth recording.** Each guest's `NetStack` is its
-  own isolated `10.0.2.0/24` — fine for host→N fanout (what `claw`/`cast`
-  do by default), but there is no shared L2/L3 between guests, so
-  fanout64's multi-hop `cascade-copy` relay has nothing to run on here. A
-  shallow check (`nc -zv`) from inside one guest reports "open" against
-  *both* another guest's own address and the gateway-forwarded path to
-  it — looking like it already works. It doesn't: the first is guest A
-  connecting to itself (every independently-booted guest gets the *same*
-  address, `10.0.2.15`, inside its own isolated subnet — it is not guest
-  B at all), and the second completes a TCP handshake but relays no
-  actual bytes (empty SSH banner). `hostfwd.mjs`'s inbound mechanism could
-  in principle forward guest→guest too (same active-open trick, guest B's
-  `NetStack` playing the "host" side), but that is unattempted, real work,
-  not something already working under the surface.
+  unattempted. Guest-to-guest connectivity now works (above), so nothing
+  structural blocks building fanout64's multi-hop cascade relay on top of
+  it — just unbuilt.
 - **aarch64 user space only, emulated.** Confirmed against unkernel's own
   README, not just this doc's own wording: the kernel itself runs as
   native wasm (not emulated), and only aarch64 *user* programs run through
   kwemu, an aarch64 CPU JIT linked into the kernel. Fine for
   SSH/orchestration-shaped work; CPU-heavy guest work is slower than
   native.
-- **Not hermetic — worse than "first use" framing suggests.** `npm
-  install` (the `unkernel` package) needs the network, but a warm local
-  npm cache lets it succeed even with the network namespace blocked —
-  that part is sometimes free. What isn't: capture runs `apk add
-  --no-cache openssh-server` inside a fresh guest on *every* invocation
-  (nothing from a prior process run is cached to disk), confirmed by
-  running with the Alpine distro image already cached and the network
-  blocked — it still fails. So `fanout-wasm` needs live network on every
-  run, not once; it stays a flake **app**, not a **check**, for the same
-  reason fanout64's real run is an app rather than a check, just for a
-  larger reason than originally written here.
+- **Not hermetic — the npm dependency is now Nix-managed, but a bigger
+  network need was hiding behind it.** `flake.nix`'s `fanoutWasmDeps`
+  fetches `unkernel` once, in the Nix sandbox, as a normal hash-pinned
+  fixed-output derivation — the app's own script no longer runs `npm
+  install` at every invocation. What that does *not* fix: capture runs
+  `apk add --no-cache openssh-server` inside a fresh guest on *every*
+  invocation (nothing from a prior process run is cached to disk),
+  confirmed by running with the Alpine distro image already cached and
+  the network blocked — it still fails. So `fanout-wasm` needs live
+  network on every run regardless, and stays a flake **app**, not a
+  **check**, for the same reason fanout64's real run is an app rather
+  than a check — now for the `apk` reason alone, not `npm` too.
 - Licensing: confirmed via `npm view unkernel license` and the shipped
   `LICENSE` file — `MIT AND GPL-2.0-only` (SDK/CLI MIT, the compiled
   kernel GPL-2.0) — compatible to vendor, same shape as Linux itself.

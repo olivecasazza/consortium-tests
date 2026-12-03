@@ -52,7 +52,7 @@
 
 import { createKernel, fetchDistro, encodeSnapshot, decodeSnapshot, NetStack } from "unkernel";
 import { directBackend } from "unkernel/node";
-import { forwardToGuest } from "./hostfwd.mjs";
+import { forwardToGuest, withGuestPeers, guestPeerAddress } from "./hostfwd.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -100,12 +100,17 @@ function nowMs() {
   return performance.now();
 }
 
-function newNetStack() {
+function newNetStack(peers = new Map()) {
   // hostLoopback: true so the guest's own gateway address (10.0.2.2) also
   // reaches the host's 127.0.0.1 for its outbound connections (apk's
   // mirrors go out over the real backend regardless; this only affects
-  // traffic the guest itself addresses at the gateway).
-  return new NetStack({ backend: directBackend(), hostLoopback: true });
+  // traffic the guest itself addresses at the gateway). `peers` (shared
+  // across every guest, filled in as each one comes up in bringUpOne)
+  // bridges a dial to another guest's guestPeerAddress() straight into
+  // that guest's own NetStack instead of out over the real backend — see
+  // hostfwd.mjs's header for why that address has to sit outside
+  // 10.0.2.0/24.
+  return new NetStack({ backend: withGuestPeers(directBackend(), peers), hostLoopback: true });
 }
 
 async function captureSshGuest({ distro, memMiB, pubkey }) {
@@ -129,15 +134,53 @@ async function captureSshGuest({ distro, memMiB, pubkey }) {
   return snapBytes;
 }
 
-async function bringUpOne({ index, snapBytes, distro, basePort }) {
+async function bringUpOne({ index, snapBytes, distro, basePort, peers }) {
   const t0 = nowMs();
   const snap = decodeSnapshot(snapBytes);
-  const netStack = newNetStack();
+  const netStack = newNetStack(peers);
   const vm = await createKernel({ distro, restore: snap, net: netStack });
   const hostPort = basePort + index;
   const server = forwardToGuest(netStack, { hostPort, guestPort: 22 });
+  peers.set(guestPeerAddress(index), netStack);
   const bootMs = nowMs() - t0;
   return { index, vm, server, hostPort, bootMs };
+}
+
+// Guest-to-guest, over the same real network stack, not a second channel:
+// vm A sends a nonce over a plain TCP connection to vm B's
+// guestPeerAddress() (10.0.3.<B+1>), not B's own 10.0.2.15 (every guest's
+// own subnet has that exact address — dialing it reaches yourself, not
+// another guest) and not the gateway's hostfwd path (that one completes a
+// handshake but relays no bytes: see doc/fanout-wasm.md). Plain `nc`, not
+// ssh: both guests are clones of the same captured image with the same
+// host key and no client-side identity for each other's sshd, and this
+// check only needs to prove real bytes crossed, not reproduce ssh.
+const GUEST_TO_GUEST_PORT = 9009;
+async function verifyGuestToGuest(guestA, guestB) {
+  const nonce = crypto.randomBytes(16).toString("hex");
+  const listen = await guestB.vm.exec(
+    "sh",
+    ["-c", `rm -f /tmp/g2g-received; (nc -l -p ${GUEST_TO_GUEST_PORT} > /tmp/g2g-received 2>/tmp/g2g.log &); sleep 0.2`],
+    { user: "root" },
+  );
+  if (listen.exitCode !== 0) {
+    return { ok: false, reason: `starting listener on guest ${guestB.index} failed (exit ${listen.exitCode}): ${listen.stdout}${listen.stderr}` };
+  }
+  const peerAddr = guestPeerAddress(guestB.index);
+  const send = await guestA.vm.exec(
+    "sh",
+    ["-c", `printf '%s' '${nonce}' | nc -w3 ${peerAddr} ${GUEST_TO_GUEST_PORT}`],
+    { user: "root" },
+  );
+  if (send.exitCode !== 0) {
+    return { ok: false, reason: `guest ${guestA.index} -> ${peerAddr} (guest ${guestB.index}) failed (exit ${send.exitCode}): ${send.stdout}${send.stderr}` };
+  }
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const read = await guestB.vm.exec("sh", ["-c", "cat /tmp/g2g-received"], { user: "root" });
+  if (read.stdout !== nonce) {
+    return { ok: false, reason: `guest ${guestA.index} -> guest ${guestB.index}: wrote ${nonce}, guest ${guestB.index} received ${JSON.stringify(read.stdout)}` };
+  }
+  return { ok: true };
 }
 
 // The three checks nix/fanout-vms makes on every node, over vm.exec rather
@@ -219,9 +262,10 @@ async function main() {
   report.snapshot_kib = Math.round(snapBytes.length / 1024);
 
   const upT0 = nowMs();
+  const peers = new Map();
   const guests = await Promise.all(
     Array.from({ length: args.count }, (_, index) =>
-      bringUpOne({ index, snapBytes, distro, basePort: args.basePort }),
+      bringUpOne({ index, snapBytes, distro, basePort: args.basePort, peers }),
     ),
   );
   report.readiness_s = (nowMs() - upT0) / 1000;
@@ -256,6 +300,15 @@ async function main() {
     report.status = "entropy_isolation_failed";
   } else {
     report.status = "ready";
+  }
+
+  if (report.status === "ready" && guests.length >= 2) {
+    const g2g = await verifyGuestToGuest(guests[0], guests[1]);
+    report.guest_to_guest_verified = g2g.ok;
+    if (!g2g.ok) {
+      report.status = "guest_to_guest_failed";
+      report.guest_to_guest_reason = g2g.reason;
+    }
   }
 
   if (args.up && report.status === "ready") {

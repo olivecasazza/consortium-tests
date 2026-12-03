@@ -49,8 +49,22 @@
 // slightly less throughput-efficient than the 1460 MSS a direct connection
 // gets. Fine for SSH/control-plane traffic; revisit if this ever forwards
 // bulk transfers.
-
+//
+// Guest-to-guest reuses the exact same trick, in the opposite direction.
+// NetStack's `ownRange()`/`backendHost()` refuse to call the backend at
+// all for anything inside the guest's own /24 (10.0.2.0/24) other than the
+// gateway — so one guest's subnet can never address another guest's by
+// construction. Give each guest a synthetic address *outside* that /24
+// (`guestPeerAddress()`, 10.0.3.x) and NetStack treats it as an ordinary
+// off-subnet destination, routed to the gateway and handed to the
+// backend's `connect()` like any other outbound connection. `withGuestPeers()`
+// wraps `directBackend()` so that dialing one of those addresses, instead of
+// opening a real socket, opens a *second* `InboundTcpConn` into the target
+// guest's own NetStack (identical to `forwardToGuest`'s technique) and
+// bridges the two guests' TCP flows directly — no real socket, no copy
+// through the host's loopback, at either end.
 import net from "node:net";
+import { EventEmitter } from "node:events";
 import { ip4, ip4str } from "unkernel";
 
 const SYN = 2, ACK = 16, FIN = 1, PSH = 8, RST = 4;
@@ -380,4 +394,82 @@ export function forwardToGuest(stack, { hostPort, guestPort, hostAddress = "127.
   });
   server.listen(hostPort, hostAddress);
   return server;
+}
+
+/** The synthetic address other guests dial to reach guest `index` (0-based) — outside 10.0.2.0/24, so NetStack routes it to the backend instead of refusing it as same-subnet. */
+export function guestPeerAddress(index) {
+  return ip4str(ip4("10.0.3.0") + index + 1);
+}
+
+/**
+ * Opens a second `InboundTcpConn`, into `peerStack`, and bridges it
+ * directly to `ev` (the `NetConnectionEvents` of the GUEST making the
+ * outbound call) — no real socket anywhere in the middle. `aSideConn`,
+ * returned to the caller, is the `NetConnection` NetStack's own internal
+ * TcpConn expects back from `NetBackend.connect()`.
+ */
+function bridgeToGuest(peerStack, guestPort, ev) {
+  const bus = new EventEmitter(); // the "socket" InboundTcpConn.attachSocket listens on
+  let destroyed = false;
+
+  const bSideSocket = {
+    on: (name, cb) => { bus.on(name, cb); },
+    write(data) { if (!destroyed) ev.onData(data); }, // the peer guest sent data -> deliver to the dialing guest
+    end() { if (!destroyed) ev.onEnd(); }, // the peer guest sent FIN
+    pause() {},
+    resume() {},
+    destroy() { if (!destroyed) { destroyed = true; ev.onClose(null); } }, // the peer guest's flow closed
+    get writableLength() { return 0; }, // no real OS buffer in the middle; the dialing guest's own window is the only limit that matters
+  };
+
+  let port;
+  let key;
+  for (let tries = 0; ; tries++) {
+    port = 20000 + Math.floor(Math.random() * 40000);
+    key = `${guestPort}/${PEER_IP}/${port}`;
+    if (!peerStack.tcp.has(key)) break;
+    if (tries > 1000) {
+      ev.onClose(new Error("guest bridge: no free synthetic port"));
+      return { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 };
+    }
+  }
+  const conn = new InboundTcpConn(peerStack, key, guestPort, PEER_IP, port);
+  peerStack.tcp.set(key, conn);
+  conn.onEstablished = () => {
+    conn.attachSocket(bSideSocket);
+    ev.onConnect();
+  };
+  conn.openSyn();
+
+  return {
+    write(data) { if (!destroyed) bus.emit("data", data); }, // the dialing guest sent data -> deliver to the peer guest
+    end() { if (!destroyed) bus.emit("end"); }, // the dialing guest sent FIN
+    destroy() { if (!destroyed) { destroyed = true; bus.emit("close", false); } },
+    pause() {},
+    resume() {},
+    get buffered() { return 0; },
+  };
+}
+
+/**
+ * Wraps a real `NetBackend` (e.g. `directBackend()`) so that dialing
+ * another guest's `guestPeerAddress()` bridges directly into that guest's
+ * NetStack, at whatever port was dialed, instead of opening a real
+ * connection; everything else (the real internet, `apk`'s mirrors, the
+ * gateway) is unaffected. `peers` is a live `Map<string, NetStack>` —
+ * safe to populate after this wrapper is built and handed to
+ * `createKernel()`, since `connect()` only reads it lazily, at dial time.
+ */
+export function withGuestPeers(backend, peers) {
+  return {
+    connect(addr, ev) {
+      const peerStack = peers.get(addr.host);
+      if (peerStack) return bridgeToGuest(peerStack, addr.port, ev);
+      return backend.connect(addr, ev);
+    },
+    udp: backend.udp ? (addr, ev) => backend.udp(addr, ev) : undefined,
+    lookup: (name) => backend.lookup(name),
+    ping: backend.ping ? (host, timeoutMs) => backend.ping(host, timeoutMs) : undefined,
+    close: () => backend.close?.(),
+  };
 }
