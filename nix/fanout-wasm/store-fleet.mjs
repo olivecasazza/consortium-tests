@@ -67,7 +67,7 @@ export async function captureWithStore({ distro, memMiB, diskMiB, scratchDir, ss
     "echo https://dl-cdn.alpinelinux.org/alpine/v$(cut -d. -f1,2 /etc/alpine-release)/community >> /etc/apk/repositories",
     "apk add --no-cache nix openssh-server openssh-client >/tmp/apk-nix.log 2>&1",
     "mkdir -p /etc/nix",
-    "printf 'build-users-group =\\nexperimental-features = nix-command\\nsandbox = false\\n' > /etc/nix/nix.conf",
+    "printf 'build-users-group =\\nexperimental-features = nix-command\\nsandbox = false\\nsubstituters =\\n' > /etc/nix/nix.conf",
     "nix-store --init",
     "ssh-keygen -A >/dev/null",
     "sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config",

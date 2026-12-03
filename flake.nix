@@ -18,10 +18,12 @@
 
     # The guest image embeds `consortium-cli` (for `cascade-copy`) and
     # exercises `consortium-nix` SSH-port parsing, so it needs the package
-    # built for the GUEST system, not a path dependency. Pinned to d96f964d
+    # built for the GUEST system, not a path dependency. Pinned to ff291e7b
     # on master: the relay-source SSH-port fix ("keep a port in a fleet
-    # address off the ssh hostname", PR #23) is in, relay sources are
-    # addressed as root@10.0.2.2:<port> and every guest-sourced hop lands.
+    # address off the ssh hostname", PR #23) is in, so relay sources are
+    # addressed as root@10.0.2.2:<port> and every guest-sourced hop lands;
+    # and claw's output gathering matches ClusterShell (PR #46 — before it,
+    # `claw -b` over SSH printed a blank line after every line of output).
     # The same rev supplies the HOST-side verifier, `cast cascade verify`,
     # which the harness's relay check delegates to — one rev for the guest
     # emitter and the host judge, so the two cannot drift apart on the wire
@@ -30,7 +32,7 @@
       # HTTPS, not SSH: Nix Checks runs on a GitHub-hosted runner that holds no
       # key for this host, and the repo is public, so the fetch must not need
       # one. The ref/rev pin is what matters; the transport is incidental.
-      url = "git+https://github.com/olivecasazza/consortium?ref=master&rev=d96f964dc16f932a24a36fb4caf737291866c9d8";
+      url = "git+https://github.com/olivecasazza/consortium?ref=master&rev=ff291e7b111311f98f1d56144b07f47f01374d18";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     # Claude Code plugin marketplace of hand-crafted agent skills, vendored at
@@ -212,29 +214,52 @@
             '';
           };
 
-          # A distributed Nix build across the fanout-wasm fleet, run two
-          # ways on the same guests: Nix's own `builders` (the host is the
-          # hub for every input and output) and consortium's
-          # doc/scatter-gather-build.md P0 (guests build their subtrees,
-          # pull intermediates from each other, the host gathers only the
-          # root). See nix/fanout-wasm/build-demo.mjs's header.
-          fanoutWasmBuild = pkgs.writeShellApplication {
-            name = "fanout-wasm-build";
+          # A distributed Nix build across the fanout-wasm fleet, driven by
+          # consortium. `fanout-wasm-build-fleet` only hosts the guests (the
+          # wasm instances need a Node process) and writes the ssh_config,
+          # machines file, cascade inventory and fleet.json consortium's
+          # tools use; `fanout-wasm-build` benchmarks it: the same graph
+          # built by Nix's own `builders` and by consortium's scatter-gather
+          # spec P0 (cascade-copy, claw per level, guest-to-guest nix copy).
+          # See doc/fanout-wasm.md, "Distributed Nix builds".
+          fanoutWasmBuildFleet = pkgs.writeShellApplication {
+            name = "fanout-wasm-build-fleet";
             runtimeInputs = [
               pkgs.nodejs_24
               pkgs.coreutils
-              pkgs.nix
               pkgs.openssh
             ];
-            meta.description = "Distributed Nix build across unkernel wasm microVMs: Nix's own builders vs peer-to-peer scatter-gather";
+            meta.description = "Keep N unkernel wasm microVMs with Nix stores up for consortium to build on";
             text = ''
               workdir=$(mktemp -d)
-              trap 'rm -rf "$workdir"' EXIT
               cp -r ${./nix/fanout-wasm}/. "$workdir"/
               cp -r ${fanoutWasmDeps}/node_modules "$workdir"/node_modules
               chmod -R u+w "$workdir"
               cd "$workdir"
-              exec node build-demo.mjs "$@"
+              # Not exec: the trap removes the copy, and a signal to this
+              # wrapper has to reach the fleet, which shuts down on SIGTERM.
+              node build-fleet.mjs "$@" &
+              fleet=$!
+              trap 'kill "$fleet" 2>/dev/null; wait "$fleet" || true; rm -rf "$workdir"' EXIT
+              trap 'exit 0' INT TERM
+              wait "$fleet"
+            '';
+          };
+          fanoutWasmBuild = pkgs.writeShellApplication {
+            name = "fanout-wasm-build";
+            runtimeInputs = [
+              fanoutWasmBuildFleet
+              consortiumHostCli
+              pkgs.coreutils
+              pkgs.gawk
+              pkgs.gnugrep
+              pkgs.jq
+              pkgs.nix
+              pkgs.openssh
+            ];
+            meta.description = "Distributed Nix build across unkernel wasm microVMs: Nix's own builders vs consortium scatter-gather";
+            text = ''
+              exec bash ${./nix/fanout-wasm/build-bench.sh} ${./nix/fanout-wasm/build-demo} "$@"
             '';
           };
           # Skill catalog harvested from the pinned context-engineering-kit.
@@ -266,7 +291,7 @@
         {
 
           packages = {
-            inherit fanout64 fanoutWasm fanoutWasmDeps fanoutWasmClosure fanoutWasmBuild skills;
+            inherit fanout64 fanoutWasm fanoutWasmDeps fanoutWasmClosure fanoutWasmBuildFleet fanoutWasmBuild skills;
             fanout64-guest = fanout.runner;
           };
 
@@ -288,10 +313,16 @@
             meta.description = "Relay a real Nix store path log2-fanout across unkernel wasm microVMs with nix copy over ssh-ng";
           };
 
+          apps.fanout-wasm-build-fleet = {
+            type = "app";
+            program = lib.getExe fanoutWasmBuildFleet;
+            meta.description = "Keep N unkernel wasm microVMs with Nix stores up for consortium to build on";
+          };
+
           apps.fanout-wasm-build = {
             type = "app";
             program = lib.getExe fanoutWasmBuild;
-            meta.description = "Distributed Nix build across unkernel wasm microVMs: Nix's own builders vs peer-to-peer scatter-gather";
+            meta.description = "Distributed Nix build across unkernel wasm microVMs: Nix's own builders vs consortium scatter-gather";
           };
 
           # Launcher safety tests. The benchmark itself needs KVM, but its

@@ -13,17 +13,17 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1790865054,
-        "narHash": "sha256-DsHua96zMZ1Aet/1u10y0rghuF1vvHGW4wixirkRSP8=",
+        "lastModified": 1795377990,
+        "narHash": "sha256-9dUhqBwQq4u1ZxZUaqjZx5v+8wIOPLnhiPa+kMqJNW4=",
         "ref": "master",
-        "rev": "d96f964dc16f932a24a36fb4caf737291866c9d8",
-        "revCount": 1082,
+        "rev": "ff291e7b111311f98f1d56144b07f47f01374d18",
+        "revCount": 1114,
         "type": "git",
         "url": "https://github.com/olivecasazza/consortium"
       },
       "original": {
         "ref": "master",
-        "rev": "d96f964dc16f932a24a36fb4caf737291866c9d8",
+        "rev": "ff291e7b111311f98f1d56144b07f47f01374d18",
         "type": "git",
         "url": "https://github.com/olivecasazza/consortium"
       }
