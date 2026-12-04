@@ -19,7 +19,7 @@
 // kernel is compiled once, by the caller's capture guest, and the compiled
 // WebAssembly.Module is handed to every worker.
 
-import { createKernel, fetchDistro, decodeSnapshot, NetStack } from "unkernel";
+import { createKernel, decodeSnapshot, NetStack } from "unkernel";
 import { directBackend, FileDisk } from "unkernel/node";
 import { forwardToGuest, withGuestPeers, guestPeerAddress, bridgeToGuest } from "./hostfwd.mjs";
 import { Worker, MessageChannel, isMainThread, workerData, parentPort } from "node:worker_threads";
@@ -54,15 +54,16 @@ export function writeSshConfig(file, guests, sshKeyPath) {
 
 /**
  * Starts `nWorkers` workers, each restoring its share of `count` guests
- * from `snapBytes` with the compiled `kernelModule`, wired to each other
- * with one MessageChannel per pair. `guestSpec(index)` gives each guest's
+ * from `snapBytes` with the compiled `kernelModule` and the `distro` image
+ * (a path, seed.mjs's resolveDistro), wired to each other with one
+ * MessageChannel per pair. `guestSpec(index)` gives each guest's
  * extras as plain data: `diskPath` (a FileDisk clone to attach) and/or
  * `hostPort` (a hostfwd.mjs forward from the host to the guest's port 22).
  * Resolves once every guest is up, with one handle per guest —
  * `{ index, exec(file, args, opts) }`, run on whichever worker owns it — and
  * each guest's restore time.
  */
-export async function startShards({ nWorkers, count, distroName, kernelModule, snapBytes, guestSpec = () => ({}) }) {
+export async function startShards({ nWorkers, count, distro, kernelModule, snapBytes, guestSpec = () => ({}) }) {
   const owners = Array.from({ length: count }, (_, i) => i % nWorkers);
   const ports = Array.from({ length: nWorkers }, () => ({}));
   for (let a = 0; a < nWorkers; a++) {
@@ -81,7 +82,7 @@ export async function startShards({ nWorkers, count, distroName, kernelModule, s
   const workers = await Promise.all(Array.from({ length: nWorkers }, (_, w) => new Promise((resolve, reject) => {
     const guests = owners.flatMap((o, index) => (o === w ? [{ index, ...guestSpec(index) }] : []));
     const worker = new Worker(new URL(import.meta.url), {
-      workerData: { fanoutShard: true, myId: w, distroName, kernelModule, snapShared, guests, owners, peerPorts: ports[w] },
+      workerData: { fanoutShard: true, myId: w, distro, kernelModule, snapShared, guests, owners, peerPorts: ports[w] },
       transferList: Object.values(ports[w]),
     });
     worker.on("error", reject);
@@ -121,9 +122,8 @@ export async function startShards({ nWorkers, count, distroName, kernelModule, s
  * so the owner keys its incoming connections by (channel, id).
  */
 async function shardMain() {
-  const { myId, distroName, kernelModule, snapShared, guests, owners, peerPorts } = workerData;
+  const { myId, distro, kernelModule, snapShared, guests, owners, peerPorts } = workerData;
   const snapBytes = new Uint8Array(snapShared).slice();
-  const distro = await fetchDistro(distroName);
   const peers = new Map();
   const stacks = new Map();
   const vms = new Map();

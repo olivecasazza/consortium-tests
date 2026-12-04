@@ -22,11 +22,11 @@
 //
 // Flow, per run:
 //   1. Capture once, on the main thread: one guest with a disk attached
-//      (`golden.img`), formatted ext4 and mounted at /nix, with Nix
-//      (Alpine community's package), sshd, the fixture key pair, and
-//      host-key checking off for peers. Snapshot. Every guest comes back
-//      from it with its store mounted and sshd running — as fanout64's
-//      guests come back from their snapshot.
+//      (`golden.img`, formatted ext4 on the host) mounted at /nix, with the
+//      seed's static Nix and OpenSSH (seed.mjs; from the flake, no network),
+//      sshd, the fixture key pair, and host-key checking off for peers.
+//      Snapshot. Every guest comes back from it with its store mounted and
+//      sshd running — as fanout64's guests come back from their snapshot.
 //   2. Restore N guests across the workers, each with its own clone of
 //      golden.img (the bytes, the write-generation sidecar, and the mtime
 //      via one `touch -r` for all clones).
@@ -39,7 +39,7 @@
 //      path valid in that node's store with the same NAR hash the host
 //      has, and /nix really ext4 on /dev/wdb, not tmpfs.
 
-import { fetchDistro } from "unkernel";
+import { readSeed, resolveDistro } from "./seed.mjs";
 import { startShards } from "./shards.mjs";
 import { captureWithStore, cloneDisks, scratchRoot, hostNix, forwardSshOpts, cascadeRelay } from "./store-fleet.mjs";
 import fs from "node:fs";
@@ -59,6 +59,8 @@ function parseArgs(argv) {
     binary: "bin/hello",
     expectStdout: null,
     workers: os.availableParallelism(),
+    seed: null,
+    seedClosure: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const next = () => argv[++i];
@@ -73,6 +75,8 @@ function parseArgs(argv) {
       case "--binary": args.binary = next(); break;
       case "--expect-stdout": args.expectStdout = next().replace(/\\n/g, "\n"); break;
       case "--workers": args.workers = Number(next()); break;
+      case "--seed": args.seed = next(); break;
+      case "--seed-closure": args.seedClosure = next(); break;
       default:
         console.error(`unknown argument: ${argv[i]}`);
         process.exit(2);
@@ -131,9 +135,10 @@ async function main() {
   // git checks out files at 644 and OpenSSH refuses a group/other-readable identity file outright.
   fs.chmodSync(args.sshKey, 0o600);
   const nWorkers = Math.min(args.workers, args.count);
-  const scratchDir = fs.mkdtempSync(path.join(scratchRoot(args.count), "fanout-wasm-closure-"));
+  const seed = readSeed(args.seed, args.seedClosure);
+  const scratchDir = fs.mkdtempSync(path.join(scratchRoot(args.count, seed.bytes), "fanout-wasm-closure-"));
   const narHash = execFileSync("nix-store", ["-q", "--hash", args.storePath], { encoding: "utf8" }).trim();
-  const narSize = Number(execFileSync("nix", ["path-info", "--json", args.storePath], { encoding: "utf8" }).match(/"narSize":\s*(\d+)/)[1]);
+  const narSize = Number(execFileSync("nix-store", ["-q", "--size", args.storePath], { encoding: "utf8" }).trim());
   const report = {
     count: args.count,
     workers: nWorkers,
@@ -147,7 +152,7 @@ async function main() {
   };
   try {
     const t0 = nowMs();
-    const distro = await fetchDistro(args.distro);
+    const distro = await resolveDistro(args.distro);
     report.fetch_distro_s = (nowMs() - t0) / 1000;
 
     const capT0 = nowMs();
@@ -157,6 +162,7 @@ async function main() {
       diskMiB: args.diskMiB,
       scratchDir,
       sshKey: args.sshKey,
+      seed,
     });
     report.capture_s = (nowMs() - capT0) / 1000;
 
@@ -166,7 +172,7 @@ async function main() {
     const { guests, bootMs } = await startShards({
       nWorkers,
       count: args.count,
-      distroName: args.distro,
+      distro,
       kernelModule,
       snapBytes,
       guestSpec: (index) => ({ diskPath: diskPaths[index], ...(index === 0 ? { hostPort: args.basePort } : {}) }),

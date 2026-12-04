@@ -23,7 +23,7 @@
 // then prints `fleet up: ...` on stderr and stays resident until SIGINT or
 // SIGTERM, when it tears the fleet down and removes the guests' disks.
 
-import { fetchDistro } from "unkernel";
+import { readSeed, resolveDistro } from "./seed.mjs";
 import { guestPeerAddress } from "./hostfwd.mjs";
 import { startShards, writeSshConfig } from "./shards.mjs";
 import { captureWithStore, cloneDisks, scratchRoot } from "./store-fleet.mjs";
@@ -41,6 +41,8 @@ function parseArgs(argv) {
     basePort: 23500,
     sshKey: path.join(import.meta.dirname, "keys", "id_fanout"),
     workers: os.availableParallelism(),
+    seed: null,
+    seedClosure: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const next = () => argv[++i];
@@ -53,6 +55,8 @@ function parseArgs(argv) {
       case "--base-port": args.basePort = Number(next()); break;
       case "--ssh-key": args.sshKey = next(); break;
       case "--workers": args.workers = Number(next()); break;
+      case "--seed": args.seed = next(); break;
+      case "--seed-closure": args.seedClosure = next(); break;
       default:
         console.error(`unknown argument: ${argv[i]}`);
         process.exit(2);
@@ -102,7 +106,8 @@ function writeFleetFiles(outDir, guests, { basePort, sshKey }) {
     builders: Object.fromEntries(names.map((n) => [n, { host: n, user: "root", maxJobs: 1, speedFactor: 1, systems: ["aarch64-linux"], features: [], sshKey: null, protocol: "ssh-ng" }])),
     flakeUri: ".",
   }, null, 2));
-  fs.writeFileSync(path.join(dir, "env"), `export PATH=${path.join(dir, "bin")}:$PATH\nexport NIX_REMOTE=${path.join(dir, "store")}\n`);
+  // NIX_CONFIG: the host's Nix here may have no nix.conf at all (a check's sandbox), and the chroot store substitutes from nowhere.
+  fs.writeFileSync(path.join(dir, "env"), `export PATH=${path.join(dir, "bin")}:$PATH\nexport NIX_REMOTE=${path.join(dir, "store")}\nexport NIX_CONFIG='experimental-features = nix-command\nsubstituters ='\n`);
 }
 
 async function main() {
@@ -110,18 +115,26 @@ async function main() {
   // git checks out files at 644 and OpenSSH refuses a group/other-readable identity file outright.
   fs.chmodSync(args.sshKey, 0o600);
   const nWorkers = Math.min(args.workers, args.count);
-  const scratchDir = fs.mkdtempSync(path.join(scratchRoot(args.count), "fanout-wasm-build-"));
+  const seed = readSeed(args.seed, args.seedClosure);
+  const scratchDir = fs.mkdtempSync(path.join(scratchRoot(args.count, seed.bytes), "fanout-wasm-build-"));
   const cleanup = () => fs.rmSync(scratchDir, { recursive: true, force: true });
   try {
     const t0 = performance.now();
-    const distro = await fetchDistro(args.distro);
-    const { snapBytes, goldenPath, kernelModule } = await captureWithStore({ distro, memMiB: args.memMiB, diskMiB: args.diskMiB, scratchDir, sshKey: args.sshKey });
+    const distro = await resolveDistro(args.distro);
+    const { snapBytes, goldenPath, kernelModule } = await captureWithStore({
+      distro,
+      memMiB: args.memMiB,
+      diskMiB: args.diskMiB,
+      scratchDir,
+      sshKey: args.sshKey,
+      seed,
+    });
     const upT0 = performance.now();
     const diskPaths = cloneDisks(goldenPath, scratchDir, args.count);
     const { guests } = await startShards({
       nWorkers,
       count: args.count,
-      distroName: args.distro,
+      distro,
       kernelModule,
       snapBytes,
       guestSpec: (index) => ({ diskPath: diskPaths[index], hostPort: args.basePort + index }),

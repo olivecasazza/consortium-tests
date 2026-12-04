@@ -29,6 +29,7 @@ import { createKernel, encodeSnapshot } from "unkernel";
 import { FileDisk } from "unkernel/node";
 import { guestPeerAddress } from "./hostfwd.mjs";
 import { newNetStack } from "./shards.mjs";
+import { installSeed, startSshd } from "./seed.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -39,49 +40,27 @@ const execFileAsync = promisify(execFile);
 
 /**
  * Boots one guest with a fresh `diskMiB` disk (`golden.img` in
- * `scratchDir`), formats it ext4 and mounts it at /nix, installs Nix
- * (Alpine community's package), sshd, the fixture key pair, and host-key
- * checking off for peers, then snapshots it. Every guest restored from the
- * snapshot comes back with its store mounted and sshd running — as
- * fanout64's guests come back from their snapshot.
+ * `scratchDir`, formatted ext4 here on the host — the guest needs no
+ * e2fsprogs) mounted at /nix, installs `seed` (seed.mjs: static Nix and
+ * OpenSSH from the flake) and registers it in the guest's Nix store, starts
+ * sshd with the fixture key pair and host-key checking off for peers, then
+ * snapshots it. Every guest restored from the snapshot comes back with its
+ * store mounted and sshd running — as fanout64's guests come back from
+ * their snapshot. Nothing here touches the network.
  */
-export async function captureWithStore({ distro, memMiB, diskMiB, scratchDir, sshKey }) {
+export async function captureWithStore({ distro, memMiB, diskMiB, scratchDir, sshKey, seed }) {
   const goldenPath = path.join(scratchDir, "golden.img");
-  const fd = fs.openSync(goldenPath, "w");
-  fs.ftruncateSync(fd, diskMiB * 1024 * 1024);
-  fs.closeSync(fd);
+  execFileSync("mkfs.ext4", ["-q", "-F", goldenPath, `${diskMiB}M`]);
 
   const cap = await createKernel({ distro, memoryMiB: memMiB, net: newNetStack(), disks: [new FileDisk(goldenPath)] });
-  const key = await cap.exec(
+  const setup = await cap.exec(
     "sh",
-    ["-c", "mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat > /root/.ssh/id_ed25519 && chmod 600 /root/.ssh/id_ed25519"],
-    { user: "root", input: fs.readFileSync(sshKey) },
+    ["-c", "mkdir -p /nix /etc/nix && mount /dev/wdb /nix && printf 'build-users-group =\\nexperimental-features = nix-command\\nsandbox = false\\nsubstituters =\\n' > /etc/nix/nix.conf"],
+    { user: "root" },
   );
-  if (key.exitCode !== 0) throw new Error(`capture: installing the fixture key failed (exit ${key.exitCode}): ${key.stderr}`);
-  const pubkey = fs.readFileSync(`${sshKey}.pub`, "utf8").trim();
-  const script = [
-    "apk add --no-cache e2fsprogs >/tmp/apk-e2fs.log 2>&1",
-    "mkfs.ext4 -F -q /dev/wdb >/tmp/mkfs.log 2>&1",
-    "mkdir -p /nix",
-    "mount /dev/wdb /nix",
-    "echo https://dl-cdn.alpinelinux.org/alpine/v$(cut -d. -f1,2 /etc/alpine-release)/community >> /etc/apk/repositories",
-    "apk add --no-cache nix openssh-server openssh-client >/tmp/apk-nix.log 2>&1",
-    "mkdir -p /etc/nix",
-    "printf 'build-users-group =\\nexperimental-features = nix-command\\nsandbox = false\\nsubstituters =\\n' > /etc/nix/nix.conf",
-    "nix-store --init",
-    "ssh-keygen -A >/dev/null",
-    "sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config",
-    "sed -i 's/#PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config",
-    `printf '%s\\n' '${pubkey}' > /root/.ssh/authorized_keys`,
-    "chmod 600 /root/.ssh/authorized_keys",
-    "printf 'Host *\\n  StrictHostKeyChecking no\\n  UserKnownHostsFile /dev/null\\n  LogLevel ERROR\\n' > /root/.ssh/config",
-    "/usr/sbin/sshd",
-  ].join(" && ");
-  const setup = await cap.exec("sh", ["-c", script], { user: "root" });
-  if (setup.exitCode !== 0) {
-    const logs = await cap.exec("sh", ["-c", "tail -5 /tmp/apk-e2fs.log /tmp/mkfs.log /tmp/apk-nix.log 2>/dev/null"], { user: "root" });
-    throw new Error(`capture store/sshd setup failed (exit ${setup.exitCode}): ${setup.stderr}${logs.stdout}`);
-  }
+  if (setup.exitCode !== 0) throw new Error(`capture: mounting /dev/wdb at /nix failed (exit ${setup.exitCode}): ${setup.stderr}`);
+  await installSeed(cap, seed, { register: true });
+  await startSshd(cap, { pubkey: fs.readFileSync(`${sshKey}.pub`, "utf8").trim(), clientKey: fs.readFileSync(sshKey) });
   let snapBytes;
   await cap.snapshot({ commit: (snap) => { snapBytes = encodeSnapshot(snap); } });
   return { snapBytes, goldenPath, kernelModule: cap.module };
@@ -101,9 +80,9 @@ export function cloneDisks(goldenPath, scratchDir, count) {
   return paths;
 }
 
-/** /dev/shm if it can hold every guest's disk image with headroom (each grows by what its guest writes, a few MB here), else the OS temp dir. */
-export function scratchRoot(count) {
-  const needBytes = (count + 1) * 64 * 1024 * 1024;
+/** /dev/shm if it can hold every guest's disk image with headroom — each carries the seed (`seedBytes`) plus what its guest writes, a few MB here — else the OS temp dir. */
+export function scratchRoot(count, seedBytes) {
+  const needBytes = (count + 1) * (seedBytes + 64 * 1024 * 1024);
   try {
     const s = fs.statfsSync("/dev/shm");
     if (s.bavail * s.bsize >= needBytes) return "/dev/shm";

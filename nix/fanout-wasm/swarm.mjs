@@ -24,9 +24,9 @@
 // the NetStack hostfwd.mjs needs; see shards.mjs's header.
 //
 // Flow:
-//   1. Boot one guest ("capture"), install and start sshd, bake in the
-//      fixture public key, then snapshot it (memory only; disks are not
-//      used, so nothing here touches /nix or a Nix store).
+//   1. Boot one guest ("capture"), install the seed's static OpenSSH
+//      (seed.mjs; from the flake, no network), start sshd with the fixture
+//      public key, then snapshot it (memory only; disks are not used).
 //   2. Restore the snapshot N times across the workers, each guest with its
 //      own NetStack and hostfwd rule (host port basePort+i -> guest port 22).
 //   3. Verify every guest the same way nix/fanout-vms does: a durable
@@ -42,11 +42,11 @@
 //      fan out into it exactly as it would into any other inventory, over
 //      a real `ssh` TCP connection all the way to the guest's sshd.
 //
-// Needs network at run time: capture `apk add`s inside the guest, and the
-// SDK downloads Alpine's distro image on first use (see doc/fanout-wasm.md
-// for why this is an `app`, not a `check`).
+// Needs no network: the distro image and the seed come from the flake (see
+// seed.mjs).
 
-import { createKernel, fetchDistro, encodeSnapshot } from "unkernel";
+import { createKernel, encodeSnapshot } from "unkernel";
+import { readSeed, resolveDistro, installSeed, startSshd } from "./seed.mjs";
 import { guestPeerAddress } from "./hostfwd.mjs";
 import { newNetStack, startShards, writeSshConfig } from "./shards.mjs";
 import os from "node:os";
@@ -65,6 +65,8 @@ function parseArgs(argv) {
     outDir: null,
     startupDeadlineS: 30,
     workers: os.availableParallelism(),
+    seed: null,
+    seedClosure: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -79,6 +81,8 @@ function parseArgs(argv) {
       case "--out-dir": args.outDir = next(); break;
       case "--startup-deadline": args.startupDeadlineS = Number(next()); break;
       case "--workers": args.workers = Number(next()); break;
+      case "--seed": args.seed = next(); break;
+      case "--seed-closure": args.seedClosure = next(); break;
       default:
         console.error(`unknown argument: ${a}`);
         process.exit(2);
@@ -103,22 +107,10 @@ function nowMs() {
   return performance.now();
 }
 
-async function captureSshGuest({ distro, memMiB, pubkey }) {
+async function captureSshGuest({ distro, memMiB, pubkey, seed }) {
   const cap = await createKernel({ distro, memoryMiB: memMiB, net: newNetStack() });
-  const script = [
-    "apk add --no-cache openssh-server >/tmp/apk.log 2>&1",
-    "ssh-keygen -A >/tmp/keygen.log 2>&1",
-    "sed -i 's/#PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config",
-    "sed -i 's/#PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config",
-    "mkdir -p /root/.ssh && chmod 700 /root/.ssh",
-    `printf '%s\\n' '${pubkey}' > /root/.ssh/authorized_keys`,
-    "chmod 600 /root/.ssh/authorized_keys",
-    "/usr/sbin/sshd",
-  ].join(" && ");
-  const setup = await cap.exec("sh", ["-c", script], { user: "root" });
-  if (setup.exitCode !== 0) {
-    throw new Error(`capture guest setup failed (exit ${setup.exitCode}): ${setup.stdout}${setup.stderr}`);
-  }
+  await installSeed(cap, seed);
+  await startSshd(cap, { pubkey });
   let snapBytes;
   await cap.snapshot({ commit: (snap) => { snapBytes = encodeSnapshot(snap); } });
   // The capture's compiled kernel, handed to every worker as-is.
@@ -219,11 +211,11 @@ async function main() {
   const report = { count: args.count, workers: nWorkers, mem_mib: args.memMiB, distro: args.distro, host_load_1m: os.loadavg()[0] };
 
   const t0 = nowMs();
-  const distro = await fetchDistro(args.distro);
+  const distro = await resolveDistro(args.distro);
   report.fetch_distro_s = (nowMs() - t0) / 1000;
 
   const capT0 = nowMs();
-  const { snapBytes, kernelModule } = await captureSshGuest({ distro, memMiB: args.memMiB, pubkey });
+  const { snapBytes, kernelModule } = await captureSshGuest({ distro, memMiB: args.memMiB, pubkey, seed: readSeed(args.seed, args.seedClosure) });
   report.capture_s = (nowMs() - capT0) / 1000;
   report.snapshot_kib = Math.round(snapBytes.length / 1024);
 
@@ -231,7 +223,7 @@ async function main() {
   const { guests, bootMs } = await startShards({
     nWorkers,
     count: args.count,
-    distroName: args.distro,
+    distro,
     kernelModule,
     snapBytes,
     guestSpec: (index) => ({ hostPort: args.basePort + index }),

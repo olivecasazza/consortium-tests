@@ -113,9 +113,9 @@ to every worker.
 
 ## How `swarm.mjs` works
 
-1. **Capture.** Boot one guest, `apk add openssh-server`, bake the fixture
-   public key into `/root/.ssh/authorized_keys`, start `sshd`, then
-   `vm.snapshot()`.
+1. **Capture.** Boot one guest, install the seed's static OpenSSH (see
+   "Built by Nix, and a check"), bake the fixture public key into
+   `/root/.ssh/authorized_keys`, start `sshd`, then `vm.snapshot()`.
 2. **Restore** the snapshot N times across the workers, each guest with its
    own `NetStack` and `hostfwd.mjs` forward (host port `23100+i` → guest
    port 22).
@@ -139,11 +139,11 @@ to every worker.
 ## How `closure-bench.mjs` works
 
 1. **Capture**, on the main thread: one guest with a disk attached
-   (`golden.img`, unkernel's `FileDisk`), formatted ext4 and mounted at
-   `/nix`, with Nix (Alpine community's package), sshd, the fixture key
-   pair, and host-key checking off for peers. Snapshot. Every guest comes
-   back from it with its store mounted and sshd running — as fanout64's
-   guests come back from their snapshot.
+   (`golden.img`, unkernel's `FileDisk`, formatted ext4 on the host) mounted
+   at `/nix`, with the seed's static Nix and OpenSSH registered in that
+   store, sshd, the fixture key pair, and host-key checking off for peers.
+   Snapshot. Every guest comes back from it with its store mounted and sshd
+   running — as fanout64's guests come back from their snapshot.
 2. **Restore** N guests across the workers, each with its own clone of
    `golden.img`. A restore's disks must report exactly the write generation
    and `stamp` (size + mtime, to the nanosecond) the snapshot recorded, so
@@ -369,6 +369,44 @@ What it shows:
   every line of SSH output; master had fixed it (#46). The pin is now
   `ff291e7`, and fanout64 re-ran green against it.
 
+## Built by Nix, and a check
+
+Nothing a guest runs comes from the network (`seed.mjs`):
+
+- **The base image** is unkernel's `alpine.erofs`, fetched once by
+  `pkgs.fetchurl` with the sha256 from unkernel's own `distros.json` for the
+  unkernel version in `package-lock.json`. The flake apps pass it as
+  `--distro <path>`, so unkernel never downloads it.
+- **The tools** are static aarch64 binaries from Nix: `nixStatic` (Nix
+  2.34.8) from the binary cache, and OpenSSH 10.5p1 cross-built
+  (`pkgsCross.aarch64-multiplatform-musl.pkgsStatic.openssh`), since the
+  cache has none and buildbot's builders are x86_64-linux. The *seed*
+  (`mkWasmSeed`) holds only the binaries a guest runs — `ssh`, `sshd`,
+  `ssh-keygen`, `sshd-session`, `sshd-auth`, and Nix's one multi-call
+  `nix` binary for store guests — stripped, with their store references
+  nuked, so its closure is that one path: 26.2 MB for ssh, 58.8 MB with
+  Nix, against 67 MB and 118 MB for the packages' whole closures. sshd's
+  nuked helper paths are set again by `SshdSessionPath`/`SshdAuthPath`.
+  Capture streams the seed into the guest as one tar over `exec` stdin,
+  extracted at its real `/nix/store` path with `bin/` and `libexec/`
+  linked into `/usr`; a guest with a store also runs `nix-store --load-db`
+  on its `closureInfo` registration, so the path is valid in its own Nix
+  database. Static, so the tools need nothing from the base image: no
+  `apk`, no Alpine packages, no `e2fsprogs` in the guest (the host formats
+  the disk).
+
+`checks.x86_64-linux.fanout-wasm-build` runs `build-bench.sh` on 8 guests
+inside the Nix sandbox — `cast health`, Nix's own builders, then
+`cascade-copy`, a `claw` per level and the gather, with every check above —
+and fails the build if any fails. Built locally with `sandbox = true` it
+takes 31 s; its log shows Nix's "you don't have Internet access" warnings
+and the report is green. That it can fail: with the merge's comparison
+flipped in `default.nix`, the same script exits 1 with "root's sorted list
+differs from the host's" for both modes.
+
+The hp02 numbers above were measured at `4fd4521`, before this, on guests
+running Alpine's own Nix 2.31.5 and OpenSSH packages.
+
 ## What this buys, and what it still doesn't
 
 **Buys:**
@@ -392,13 +430,14 @@ What it shows:
   README: the kernel itself runs as native wasm (not emulated), and only
   aarch64 *user* programs run through kwemu, an aarch64 CPU JIT linked into
   the kernel. Payloads have to be built for aarch64 (musl) to run.
-- **Not hermetic.** `flake.nix`'s `fanoutWasmDeps` fetches `unkernel` once,
-  in the Nix sandbox, as a hash-pinned fixed-output derivation, so neither
-  app runs `npm install`. But capture runs `apk add` inside a fresh guest
-  on every invocation (`openssh-server`; plus `e2fsprogs`, `nix` from
-  Alpine's community repository and `openssh-client` for `closure-bench`),
-  confirmed by running with the Alpine distro image already cached and the
-  network blocked — it fails. Both stay flake **apps**, not **checks**.
+- **Some inputs only come from the binary cache.** The guests' static Nix
+  is aarch64-linux, which buildbot's x86_64 builders can substitute but
+  not build: a nixpkgs bump whose `nixStatic` Hydra has not built yet
+  breaks the check until it has. The closure payload
+  (`pkgsStatic.hello`) has the same dependency. And every store guest's
+  disk carries the 58.8 MB seed, so a 64-guest run clones about 3.8 GB
+  onto `/dev/shm` (`scratchRoot` falls back to the temp dir when that does
+  not fit); every swarm guest holds the 26.2 MB ssh seed in memory.
 - Licensing: confirmed via `npm view unkernel license` and the shipped
   `LICENSE` file — `MIT AND GPL-2.0-only` (SDK/CLI MIT, the compiled
   kernel GPL-2.0) — compatible to vendor, same shape as Linux itself.
@@ -418,13 +457,16 @@ nix run .#fanout-wasm-build -- --count 16                   # distributed Nix bu
 ```
 
 `swarm.mjs`'s flags: `--count`, `--workers` (default: host cores),
-`--mem-mib`, `--distro`, `--base-port`, `--ssh-key`, `--up`, `--out-dir`,
+`--mem-mib`, `--distro` (an image path, or a name unkernel downloads),
+`--seed` and `--seed-closure` (required; the flake apps pass both),
+`--base-port`, `--ssh-key`, `--up`, `--out-dir`,
 `--startup-deadline`. Exit code 0 only when every guest passed every check;
 any failure, or exceeding `--startup-deadline`, exits 1 with the same JSON
 report naming which guest and which check failed.
 
 `closure-bench.mjs`'s flags: `--count`, `--workers`, `--mem-mib` (default
-512, fanout64's guest size), `--disk-mib`, `--distro`, `--base-port`,
+512, fanout64's guest size), `--disk-mib`, `--distro`, `--seed`,
+`--seed-closure`, `--base-port`,
 `--ssh-key`, `--store-path`, `--binary` (default `bin/hello`),
 `--expect-stdout` (`\n` decodes to a newline). The flake app supplies
 `--store-path` and `--expect-stdout`. Same exit code convention;
@@ -434,7 +476,8 @@ NAR hash, or `/nix` not being real ext4 on `/dev/wdb`. The report also
 records `disk_dir`, `host_load_1m`, `host_to_seed_s` and `relay_s`.
 
 `build-fleet.mjs`'s flags: `--count`, `--out-dir` (required), `--workers`,
-`--mem-mib`, `--disk-mib`, `--distro`, `--base-port` (default 23500),
-`--ssh-key`. `build-bench.sh` takes `--count`, a power of two (each merge
+`--mem-mib`, `--disk-mib`, `--distro`, `--seed`, `--seed-closure`,
+`--base-port` (default 23500), `--ssh-key`. `build-bench.sh` takes
+`--count`, a power of two (each merge
 level is one `pinch` stride set); it prints the JSON report on stdout and
 exits 0 only when every check above passed.
