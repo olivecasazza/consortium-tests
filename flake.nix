@@ -18,10 +18,12 @@
 
     # The guest image embeds `consortium-cli` (for `cascade-copy`) and
     # exercises `consortium-nix` SSH-port parsing, so it needs the package
-    # built for the GUEST system, not a path dependency. Pinned to d96f964d
+    # built for the GUEST system, not a path dependency. Pinned to ff291e7b
     # on master: the relay-source SSH-port fix ("keep a port in a fleet
-    # address off the ssh hostname", PR #23) is in, relay sources are
-    # addressed as root@10.0.2.2:<port> and every guest-sourced hop lands.
+    # address off the ssh hostname", PR #23) is in, so relay sources are
+    # addressed as root@10.0.2.2:<port> and every guest-sourced hop lands;
+    # and claw's output gathering matches ClusterShell (PR #46 — before it,
+    # `claw -b` over SSH printed a blank line after every line of output).
     # The same rev supplies the HOST-side verifier, `cast cascade verify`,
     # which the harness's relay check delegates to — one rev for the guest
     # emitter and the host judge, so the two cannot drift apart on the wire
@@ -30,7 +32,7 @@
       # HTTPS, not SSH: Nix Checks runs on a GitHub-hosted runner that holds no
       # key for this host, and the repo is public, so the fetch must not need
       # one. The ref/rev pin is what matters; the transport is incidental.
-      url = "git+https://github.com/olivecasazza/consortium?ref=master&rev=d96f964dc16f932a24a36fb4caf737291866c9d8";
+      url = "git+https://github.com/olivecasazza/consortium?ref=master&rev=ff291e7b111311f98f1d56144b07f47f01374d18";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     # Claude Code plugin marketplace of hand-crafted agent skills, vendored at
@@ -128,6 +130,201 @@
                 "$@"
             '';
           };
+
+          # A second, software-only fanout fleet: N aarch64 Linux guests
+          # booted by unkernel (github.com/pithings/unkernel) as in-process
+          # wasm instances — no QEMU, no KVM/HVF, no VM-capable host at all.
+          # It does not replace fanout64 (see doc/fanout-wasm.md for what
+          # each is for): it needs no /nix store on disk and no store/disk
+          # volumes, so it carries no Nix closure and benchmarks nothing
+          # about closure distribution. What it buys is a fanout target
+          # that runs anywhere Node runs, including a plain container with
+          # no nested virtualization.
+          #
+          # npm fetches `unkernel` from the registry; `fanoutWasmDeps` below
+          # does that once, in the Nix sandbox, as a normal fixed-output
+          # derivation (hash-pinned by `npmDepsHash`, same as any other
+          # fetched input in this flake) — so the app's own script never
+          # runs `npm install`. The rest of what a guest needs comes from
+          # Nix too (`unkernelAlpine`, `wasmSshSeed`, `wasmStoreSeed`), so
+          # no driver touches the network and the build demo is a `check`.
+          fanoutWasmDeps = pkgs.buildNpmPackage {
+            pname = "consortium-fanout-wasm-deps";
+            version = "0.0.0";
+            src = ./nix/fanout-wasm;
+            npmDepsHash = "sha256-CgTPQYjn0+nvA0I1Cf3YIE9D6x8AmVdh2qtxZ9eP8Gs=";
+            dontNpmBuild = true;
+            installPhase = ''
+              mkdir -p "$out"
+              cp -r node_modules "$out"/node_modules
+            '';
+          };
+
+          # unkernel's Alpine image, pinned to the sha256 unkernel's own
+          # distros.json lists for the release matching the unkernel version
+          # in package-lock.json (0.3.0-261130-3ef745b). The drivers take it
+          # as a path, so unkernel never downloads it.
+          unkernelAlpine = pkgs.fetchurl {
+            url = "https://github.com/pithings/unkernel/releases/download/v0.3.0-261130-3ef745b/alpine.erofs";
+            sha256 = "b7f5c84d35dbcb999a8b59e57928fc3411e5f153d7cbf8422dd8efee60da15af";
+          };
+
+          # What a guest runs beyond the base image (seed.mjs): static
+          # aarch64 tools, streamed into the capture guest at their real
+          # /nix/store path. Static, so they need nothing from the image.
+          # Nix comes from the binary cache (Hydra builds nixStatic for
+          # aarch64-linux natively); OpenSSH is cross-built here, because the
+          # cache has no static aarch64 OpenSSH and buildbot's builders are
+          # x86_64-linux.
+          #
+          # Only the binaries a guest runs, stripped, with their store
+          # references nuked: the packages' whole closures were 67 MB (ssh)
+          # and 118 MB (ssh + Nix), which every store guest's disk clone and
+          # every swarm guest's memory would carry. A nuked reference is a
+          # compiled-in default path that no longer resolves — sshd's helper
+          # paths, which sshd_config's SshdSessionPath/SshdAuthPath replace
+          # (seed.mjs), and Nix's own bin dir and CA bundle, which a guest
+          # building with its builders off and copying over ssh-ng never uses.
+          wasmGuestNix = nixpkgs.legacyPackages.aarch64-linux.nixStatic;
+          wasmGuestOpenssh = pkgs.pkgsCross.aarch64-multiplatform-musl.pkgsStatic.openssh;
+          mkWasmSeed =
+            name: withNix:
+            let
+              seed =
+                pkgs.runCommand "fanout-wasm-${name}-seed"
+                  {
+                    nativeBuildInputs = [
+                      pkgs.pkgsCross.aarch64-multiplatform-musl.buildPackages.binutils
+                      pkgs.nukeReferences
+                    ];
+                  }
+                  ''
+                    mkdir -p $out/bin $out/libexec
+                    cp ${wasmGuestOpenssh}/bin/{ssh,sshd,ssh-keygen} $out/bin/
+                    cp ${wasmGuestOpenssh}/libexec/{sshd-session,sshd-auth} $out/libexec/
+                    ${lib.optionalString withNix ''
+                      cp ${wasmGuestNix}/bin/nix $out/bin/
+                      for l in nix-store nix-build nix-instantiate nix-daemon; do ln -s nix $out/bin/$l; done
+                    ''}
+                    chmod u+w $out/bin/* $out/libexec/*
+                    for f in $out/bin/* $out/libexec/*; do
+                      if [ ! -L "$f" ]; then
+                        aarch64-unknown-linux-musl-strip "$f"
+                        nuke-refs "$f"
+                      fi
+                    done
+                  '';
+              closure = pkgs.closureInfo { rootPaths = [ seed ]; };
+            in
+            "--seed ${seed} --seed-closure ${closure}";
+          wasmSshSeed = mkWasmSeed "ssh" false;
+          wasmStoreSeed = mkWasmSeed "store" true;
+
+          # One of nix/fanout-wasm's node drivers, run from a writable copy
+          # of the directory next to its node_modules. Not `exec node`: an
+          # exec'd shell never runs its EXIT trap, and the copy leaked on
+          # every run until this replaced it. Node runs as a child instead,
+          # its exit status is the app's, and a signal to the app reaches it
+          # (a resident fleet shuts down on SIGTERM).
+          fanoutWasmNodeApp =
+            { name, script, description, runtimeInputs, args ? "" }:
+            pkgs.writeShellApplication {
+              inherit name runtimeInputs;
+              meta.description = description;
+              text = ''
+                workdir=$(mktemp -d)
+                cp -r ${./nix/fanout-wasm}/. "$workdir"/
+                cp -r ${fanoutWasmDeps}/node_modules "$workdir"/node_modules
+                chmod -R u+w "$workdir"
+                cd "$workdir"
+                node ${script} ${args} "$@" &
+                child=$!
+                # Under writeShellApplication's `set -e`, a failing command
+                # here would abort the trap before the rm and become the exit
+                # status; the child has usually exited already.
+                trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; rm -rf "$workdir"' EXIT
+                trap 'exit 130' INT
+                trap 'exit 143' TERM
+                wait "$child"
+              '';
+            };
+
+          fanoutWasm = fanoutWasmNodeApp {
+            name = "fanout-wasm";
+            script = "swarm.mjs";
+            args = "--distro ${unkernelAlpine} ${wasmSshSeed}";
+            runtimeInputs = [
+              pkgs.nodejs_24
+              pkgs.coreutils
+              pkgs.gnutar
+              pkgs.openssh
+              consortiumHostCli
+            ];
+            description = "Launch N unkernel wasm microVMs and verify SSH fanout into them";
+          };
+
+          # fanout64's closure-distribution benchmark on the fanout-wasm
+          # fleet: a real store path relayed log2-fanout with fanout64's own
+          # per-hop command (`nix copy --no-check-sigs --to ssh-ng://...`),
+          # into each guest's Nix store on a real ext4 disk (unkernel's
+          # FileDisk). The guests are Alpine/musl aarch64 whatever the host,
+          # so the payload is the static aarch64 `hello` from the binary
+          # cache, not fanout64's glibc one. See
+          # nix/fanout-wasm/closure-bench.mjs's header for the full design.
+          wasmClosurePayload = nixpkgs.legacyPackages.aarch64-linux.pkgsStatic.hello;
+          fanoutWasmClosure = fanoutWasmNodeApp {
+            name = "fanout-wasm-closure";
+            script = "closure-bench.mjs";
+            args = "--distro ${unkernelAlpine} ${wasmStoreSeed} --store-path ${wasmClosurePayload} --expect-stdout 'Hello, world!\\n'";
+            runtimeInputs = [
+              pkgs.nodejs_24
+              pkgs.coreutils
+              pkgs.e2fsprogs
+              pkgs.gnutar
+              pkgs.nix
+              pkgs.openssh
+            ];
+            description = "Relay a real Nix store path log2-fanout across unkernel wasm microVMs with nix copy over ssh-ng";
+          };
+
+          # A distributed Nix build across the fanout-wasm fleet, driven by
+          # consortium. `fanout-wasm-build-fleet` only hosts the guests (the
+          # wasm instances need a Node process) and writes the ssh_config,
+          # machines file, cascade inventory and fleet.json consortium's
+          # tools use; `fanout-wasm-build` benchmarks it: the same graph
+          # built by Nix's own `builders` and by consortium's scatter-gather
+          # spec P0 (cascade-copy, claw per level, guest-to-guest nix copy).
+          # See doc/fanout-wasm.md, "Distributed Nix builds".
+          fanoutWasmBuildFleet = fanoutWasmNodeApp {
+            name = "fanout-wasm-build-fleet";
+            script = "build-fleet.mjs";
+            args = "--distro ${unkernelAlpine} ${wasmStoreSeed}";
+            runtimeInputs = [
+              pkgs.nodejs_24
+              pkgs.coreutils
+              pkgs.e2fsprogs
+              pkgs.gnutar
+              pkgs.openssh
+            ];
+            description = "Keep N unkernel wasm microVMs with Nix stores up for consortium to build on";
+          };
+          fanoutWasmBuild = pkgs.writeShellApplication {
+            name = "fanout-wasm-build";
+            runtimeInputs = [
+              fanoutWasmBuildFleet
+              consortiumHostCli
+              pkgs.coreutils
+              pkgs.gawk
+              pkgs.gnugrep
+              pkgs.jq
+              pkgs.nix
+              pkgs.openssh
+            ];
+            meta.description = "Distributed Nix build across unkernel wasm microVMs: Nix's own builders vs consortium scatter-gather";
+            text = ''
+              exec bash ${./nix/fanout-wasm/build-bench.sh} ${./nix/fanout-wasm/build-demo} "$@"
+            '';
+          };
           # Skill catalog harvested from the pinned context-engineering-kit.
           # `$out` is a directory of skill directories whose names equal their
           # SKILL.md `name:` frontmatter value (never the source directory
@@ -157,7 +354,7 @@
         {
 
           packages = {
-            inherit fanout64 skills;
+            inherit fanout64 fanoutWasm fanoutWasmDeps fanoutWasmClosure fanoutWasmBuildFleet fanoutWasmBuild skills;
             fanout64-guest = fanout.runner;
           };
 
@@ -165,6 +362,30 @@
             type = "app";
             program = lib.getExe fanout64;
             meta.description = "Launch N independent microVMs and benchmark log2 Nix closure distribution";
+          };
+
+          apps.fanout-wasm = {
+            type = "app";
+            program = lib.getExe fanoutWasm;
+            meta.description = "Launch N unkernel wasm microVMs and verify SSH fanout into them";
+          };
+
+          apps.fanout-wasm-closure = {
+            type = "app";
+            program = lib.getExe fanoutWasmClosure;
+            meta.description = "Relay a real Nix store path log2-fanout across unkernel wasm microVMs with nix copy over ssh-ng";
+          };
+
+          apps.fanout-wasm-build-fleet = {
+            type = "app";
+            program = lib.getExe fanoutWasmBuildFleet;
+            meta.description = "Keep N unkernel wasm microVMs with Nix stores up for consortium to build on";
+          };
+
+          apps.fanout-wasm-build = {
+            type = "app";
+            program = lib.getExe fanoutWasmBuild;
+            meta.description = "Distributed Nix build across unkernel wasm microVMs: Nix's own builders vs consortium scatter-gather";
           };
 
           # Launcher safety tests. The benchmark itself needs KVM, but its
@@ -220,6 +441,23 @@
                 chmod -R u+w ci-scripts
                 python -m unittest discover -s ci-scripts/tests -p 'test_*.py' -v
                 touch $out
+              '';
+          # consortium on a real multi-node fleet, no KVM needed: 8 wasm
+          # guests with Nix stores and sshd, then cast health, Nix's own
+          # remote builders, and consortium's scatter-gather build
+          # (cascade-copy, claw per level over pinch stride sets, guest to
+          # guest nix copy), each checked (doc/fanout-wasm.md, "Distributed
+          # Nix builds"). Hermetic: every input is pinned by this flake, and
+          # the guests' only network is loopback inside the sandbox.
+          checks.fanout-wasm-build =
+            pkgs.runCommand "consortium-fanout-wasm-build-check"
+              {
+                nativeBuildInputs = [ fanoutWasmBuild ];
+              }
+              ''
+                export HOME=$TMPDIR
+                fanout-wasm-build --count 8 > report.json
+                cp report.json $out
               '';
           devShells.default = pkgs.mkShell {
             # The parity suite is pytest against the vendored oracle in `lib/`,
