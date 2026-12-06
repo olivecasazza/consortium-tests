@@ -174,28 +174,32 @@ static build has none.
 
 ## Head-to-head vs fanout64
 
-On hp02, a nixlab worker otherwise idle (1-minute load 0.76 before the
+On hp02, a nixlab worker otherwise idle (1-minute load 0.91 before the
 first run): Xeon E5-2650 v3, 40 hardware threads, 62 GiB RAM, KVM, rotational
-RAID storage. Both harnesses run interleaved — run *i* of each size back to
-back — 3 runs per size, median with min–max. The load average during the
-runs (1.6–15.1) is the harnesses' own: it lags the previous run.
+RAID storage. All three harnesses run interleaved — run *i* of each size back
+to back, after one unrecorded warm-up of each — 3 runs per size, median with
+min–max, at consortium-tests `1006d97`. The load average at the start of
+each run (0.58–7.28) is the harnesses' own: it lags the previous run.
 
 | N  | fanout64 readiness | wasm `closure-bench` readiness | wasm `swarm` readiness | fanout64 deployment | wasm deployment |
 |----|--------------------|--------------------------------|------------------------|---------------------|-----------------|
-| 8  | 2.264 s (2.243–2.298) | 0.868 s (0.830–0.877) | 0.598 s (0.596–0.599) | 1.931 s (1.910–1.955) | 12.830 s (12.819–12.973) |
-| 32 | 2.313 s (2.309–2.448) | 1.373 s (1.207–2.048) | 0.933 s (0.918–1.041) | 3.079 s (3.056–3.121) | 20.792 s (20.668–20.885) |
-| 64 | 2.928 s (2.911–2.948) | 1.965 s (1.882–2.004) | 1.279 s (1.252–1.466) | 4.330 s (4.306–4.360) | 28.691 s (28.402–28.955) |
+| 8  | 2.170 s (1.924–2.189) | 0.439 s (0.432–0.444) | 0.426 s (0.419–0.427) | 1.923 s (1.908–1.935) | 9.722 s (9.594–9.768) |
+| 32 | 2.182 s (2.160–2.186) | 0.659 s (0.654–0.664) | 0.645 s (0.641–0.650) | 3.058 s (3.025–3.080) | 15.264 s (15.254–15.317) |
+| 64 | 2.925 s (2.913–2.972) | 1.082 s (1.053–1.086) | 0.995 s (0.960–0.997) | 4.328 s (4.307–4.340) | 20.436 s (20.116–20.534) |
 
-(`swarm` was measured in an earlier interleaved batch on the same host;
-fanout64's medians in that batch were within 2 % of these for readiness and
-within 5.3 % for deployment.)
+fanout64 is within 0.7 % of its first measurement on this host (at
+`4fd4521`) for deployment and 5.7 % for readiness, so the host is
+comparable. The wasm guests then ran Alpine's Nix and OpenSSH packages:
+deployment took 12.830, 20.792 and 28.691 s, and readiness 0.868–1.965 s
+with a disk and 0.598–1.279 s without.
 
 What this shows:
 
-- **Readiness: wasm wins**, 1.5–2.6× with a disk per guest, 2.3–3.9× without
+- **Readiness: wasm wins**, 2.7–4.9× with a disk per guest, 2.9–5.1× without
   one.
-- **Deployment, the same work per hop: fanout64 wins, ~6.6× at 64 nodes.**
-  wasm's host-to-seed copy takes ~2.0–2.3 s and each relay round ~3.1–3.6 s
+- **Deployment, the same work per hop: fanout64 wins, ~4.7× at 64 nodes**
+  (~6.6× on the Alpine-package guests). wasm's host-to-seed copy takes
+  ~1.5–1.6 s and each relay round ~2.7–3.1 s
   on this host. A hop starts `nix`, an SSH session and a remote
   `nix-daemon`, and in these guests all of that is aarch64 user space under
   kwemu's emulation; in fanout64 it runs natively under KVM. Measured on a
@@ -318,24 +322,32 @@ exactly once (each built exactly once — the spec's §8 invariant); for
 scatter, the trace equals `default.nix`'s `placement`. Any failure exits 1
 and names itself in the report's `failures`.
 
-**Results** — hp02 (as above), 3 runs per size, median with min–max:
+**Results** — hp02 (as above), 3 runs per size, median with min–max, at
+consortium-tests `1006d97` on the hermetic guests described below:
 
 | N  | derivations | hub makespan | scatter makespan | hub ÷ scatter | guests building (hub / scatter) | outputs landing on the host (hub / scatter) |
 |----|-------------|--------------|------------------|---------------|---------------------------------|---------------------------------------------|
-| 16 | 31  | 74.1 s (73.5–77.0)    | 71.0 s (70.3–71.5)    | 1.04× | 3 / 16 | 31 (1.68 MB) / 1 (0.34 MB) |
-| 32 | 63  | 147.3 s (147.1–150.1) | 112.9 s (112.6–113.6) | 1.31× | 4 / 32 | 63 (4.03 MB) / 1 (0.67 MB) |
-| 64 | 127 | 285.7 s (285.5–286.2) | 221.3 s (218.0–226.3) | 1.29× | 5 / 64 | 127 (9.40 MB) / 1 (1.34 MB) |
+| 16 | 31  | 46.0 s (45.7–46.1)    | 49.2 s (49.0–49.6)    | 0.93× | 4 / 16   | 31 (1.68 MB) / 1 (0.34 MB) |
+| 32 | 63  | 91.2 s (91.2–91.3)    | 78.6 s (77.1–79.3)    | 1.16× | 4–5 / 32 | 63 (4.03 MB) / 1 (0.67 MB) |
+| 64 | 127 | 184.6 s (184.5–185.8) | 151.9 s (151.6–157.3) | 1.22× | 7 / 64   | 127 (9.40 MB) / 1 (1.34 MB) |
 
-Scatter's makespan splits into the source relay (`cascade-copy`: 18.6,
-25.0 and 33.5 s), the five-to-seven `claw` levels (50.5, 85.9 and 185.5 s)
-and the gather (1.9, 2.0 and 2.3 s). Load average during the runs:
-0.72–7.37, the harness's own. Measured at consortium-tests `4fd4521`.
+Scatter's makespan splits into the source relay (`cascade-copy`: 12.1,
+16.0 and 20.8 s), the five-to-seven `claw` levels (36.1, 61.6 and 130.0 s)
+and the gather (1.1, 1.1 and 1.2 s). Load average at the end of each run:
+2.67–6.74, the harness's own (0.43 before the first).
+
+The first measurement, at `4fd4521` on guests running Alpine's Nix 2.31.5
+and OpenSSH packages, found 74.1 / 71.0, 147.3 / 112.9 and 285.7 / 221.3 s
+(1.04×, 1.31×, 1.29×). The static Nix and OpenSSH cut the hub's time by
+35–38 % and scatter's by 30–31 %, and the hub's dispatch gap — one SSH
+connect per derivation, in series (below) — by 41 %.
 
 What it shows:
 
 - **Nix dispatches remote builds one at a time.** In hub mode the host
-  starts a build every 1.56–1.59 s (median, every run, every fleet size),
-  and keeps only 3, 4 and 5 guests busy at 16, 32 and 64. The cause is in
+  starts a build every 0.92–0.94 s (median, every run, every fleet size;
+  1.56–1.59 s on the Alpine-package guests), and keeps only 4, 4–5 and 7
+  guests busy at 16, 32 and 64. The cause is in
   Nix:
   [`DerivationBuildingGoal::tryBuildHook`](https://github.com/NixOS/nix/blob/master/src/libstore/build/derivation-building-goal.cc)
   blocks the requester's worker on a `readLine` from the build hook, and
@@ -345,18 +357,19 @@ What it shows:
   So the requester starts builds one SSH connect at a time, and builders
   whose `ssh` + `nix-daemon --stdio` startup is slow (here: emulated) cap
   the pool at roughly build time ÷ connect time, however many machines are
-  listed. The spec's §2 lists the hub's costs; this one is not among them.
-- **Scatter uses every guest** and wins by 1.31× and 1.29× at 32 and 64
+  listed. The spec's §2 now lists this as item 6.
+- **Scatter uses every guest** and wins by 1.16× and 1.22× at 32 and 64
   guests, while all 2L−1 outputs land on the host in hub mode against 1
-  in scatter (9.40 MB vs 1.34 MB at 64). At 16 it barely wins (1.04×):
-  shipping the source costs as much as the parallelism saves.
+  in scatter (9.40 MB vs 1.34 MB at 64). At 16 it loses (0.93×): shipping
+  the source costs more than the parallelism saves.
 - **A relay is the wrong tool for a few kilobytes.** `cascade-copy` moves
   the graph source (a 5,592-byte NAR) in log2 rounds, and every hop pays a fixed `ssh` +
-  `nix-daemon` startup on an emulated guest: 18.6 s at 16 guests. The
-  earlier version of this harness pushed `.drv`s from the host to every
-  guest at once in one round: 5.2 s at 16, 13.8 s at 32, 38.5 s at 64. So
-  for a tiny payload the relay loses below 64 guests and wins at 64 — the
-  spec's §7 "Can lose" case, measured.
+  `nix-daemon` startup on an emulated guest: 12.1 s at 16 guests, 20.8 s
+  at 64. On the Alpine-package guests the relay took 18.6, 25.0 and 33.5
+  s, and the earlier version of this harness, which pushed `.drv`s from
+  the host to every guest at once in one round, took 5.2, 13.8 and 38.5 s
+  (not re-measured on these guests). So for a tiny payload the relay lost
+  below 64 guests and won at 64 — the spec's §7 "Can lose" case.
 - **Each level waits for its slowest guest.** One `claw` per level is a
   static plan with a barrier between levels — the spec's §5 calls for
   work stealing on top — and every `step.sh` also evaluates the graph in
@@ -404,8 +417,9 @@ and the report is green. That it can fail: with the merge's comparison
 flipped in `default.nix`, the same script exits 1 with "root's sorted list
 differs from the host's" for both modes.
 
-The hp02 numbers above were measured at `4fd4521`, before this, on guests
-running Alpine's own Nix 2.31.5 and OpenSSH packages.
+The hp02 numbers above were measured on these guests, at `1006d97`; the
+first measurements, at `4fd4521` on guests running Alpine's own Nix 2.31.5
+and OpenSSH packages, are quoted beside them.
 
 ## What this buys, and what it still doesn't
 
@@ -423,7 +437,7 @@ running Alpine's own Nix 2.31.5 and OpenSSH packages.
 
 **Costs — why this stays a separate, experimental tier:**
 - **Emulated user space makes per-process work slow.** Closure distribution
-  with real `nix copy` hops is ~6.6× slower than fanout64 on the same host
+  with real `nix copy` hops is ~4.7× slower than fanout64 on the same host
   (above). Anything that starts many short-lived processes or does
   public-key crypto in the guest pays the same tax.
 - **aarch64 user space only, emulated.** Confirmed against unkernel's own
