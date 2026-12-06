@@ -233,18 +233,22 @@
               meta.description = description;
               text = ''
                 workdir=$(mktemp -d)
+                child=
+                # Cleanup ignores INT/TERM: a process-group kill reaches this
+                # shell and its caller, whose own cleanup TERMs it again, and
+                # a trapped signal here would `exit` before the rm. Under
+                # writeShellApplication's `set -e`, a failing command would
+                # also abort the trap before the rm and become the exit
+                # status; the child has usually exited already.
+                trap 'trap "" INT TERM; if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; rm -rf "$workdir"' EXIT
+                trap 'exit 130' INT
+                trap 'exit 143' TERM
                 cp -r ${./nix/fanout-wasm}/. "$workdir"/
                 cp -r ${fanoutWasmDeps}/node_modules "$workdir"/node_modules
                 chmod -R u+w "$workdir"
                 cd "$workdir"
                 node ${script} ${args} "$@" &
                 child=$!
-                # Under writeShellApplication's `set -e`, a failing command
-                # here would abort the trap before the rm and become the exit
-                # status; the child has usually exited already.
-                trap 'kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; rm -rf "$workdir"' EXIT
-                trap 'exit 130' INT
-                trap 'exit 143' TERM
                 wait "$child"
               '';
             };
