@@ -7,6 +7,6 @@
     "node": ">=24"
   },
   "dependencies": {
-    "unkernel": "0.3.0-261130-3ef745b"
+    "unkernel": "0.3.0-261211-8c60aa6"
   }
 }
